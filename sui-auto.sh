@@ -816,6 +816,10 @@ def uninstall():
 
 def main():
     check(sys.version_info >= (3,8), '需要 Python 3.8 或更新版本。')
+    if STATE.is_file():
+        saved = json.loads(STATE.read_text())
+        check('editing' not in saved and saved.get('profile','1')=='1',
+              '该节点已切换协议或修改尚未完成，请使用仓库中的交互版本管理。')
     if ACTION=='uninstall':
         return uninstall()
     check(ACTION=='install' or STATE.exists(),'没有可供更新的节点。')

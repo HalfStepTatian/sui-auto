@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # S-UI v1.7.1 | Alpine + OpenRC / Debian / Ubuntu | bash sui-interactive.sh
-# 首次安装交互选择协议、端口和域名。通过 /dev/tty 读取输入，支持 curl 管道。
+# 首次运行交互安装，已有一键版或交互版则管理原节点。通过 /dev/tty 读取输入。
 # bash sui-interactive.sh --refresh-domain  重新筛选已安装节点的域名
 # bash sui-interactive.sh --uninstall       停止并卸载，备份至 /root
 # 先读完整个命令块，防止管道传输中断后执行残缺脚本。
@@ -42,14 +42,20 @@ fi
 printf '检测到 %s | %s | %s\n' "${PRETTY_NAME:-$ID}" "$(uname -m)" "$SUI_INIT"
 case "$(uname -m)" in x86_64|aarch64|arm64) ;; *) die '仅支持 amd64 和 arm64。';; esac
 cd /root
-[[ ! -L /root/.sui-interactive ]] || die '状态目录不能是符号链接。'
-if [[ "$SUI_ACTION" != install ]]; then
-    [[ -f .sui-interactive/state.json && ! -L .sui-interactive/state.json ]] || die '找不到本脚本的安装记录，未改动现有服务。'
+export SUI_STATE_DIR=/root/.sui-interactive
+for dir in /root/.sui-auto /root/.sui-interactive; do
+    [[ ! -L "$dir" && ! -L "$dir/state.json" ]] || die '状态路径不能是符号链接。'
+done
+if [[ -f /root/.sui-auto/state.json ]]; then
+    [[ ! -f /root/.sui-interactive/state.json ]] || die '存在两份安装记录，请先确认当前面板所属。'
+    export SUI_STATE_DIR=/root/.sui-auto
 fi
-mkdir -p /root/.sui-interactive
-chmod 700 /root/.sui-interactive
-if [[ ! -f .sui-interactive/state.json && ! -f .sui-interactive/installer.log ]]; then
-    [[ ! -f /root/.sui-auto/state.json ]] || die '检测到一键版本，已停止以保留已有节点。请在空白 VPS 上安装交互版本。'
+if [[ "$SUI_ACTION" != install ]]; then
+    [[ -f "$SUI_STATE_DIR/state.json" ]] || die '找不到一键版或交互版的安装记录。'
+fi
+mkdir -p "$SUI_STATE_DIR"
+chmod 700 "$SUI_STATE_DIR"
+if [[ ! -f "$SUI_STATE_DIR/state.json" && ! -f "$SUI_STATE_DIR/installer.log" ]]; then
     for file in /usr/local/s-ui /usr/bin/s-ui /etc/systemd/system/{s-ui,sing-box}.service /etc/init.d/s-ui; do
         [[ ! -e "$file" && ! -L "$file" ]] || die "已存在 $file，为保护原配置已停止。"
     done
@@ -78,7 +84,7 @@ import http.client, html.parser, unicodedata
 import uuid, functools
 from pathlib import Path
 
-BASE = Path('/root/.sui-interactive')
+BASE = Path(os.environ.get('SUI_STATE_DIR','/root/.sui-interactive'))
 STATE, LOG, RESULT = (BASE / n for n in ('state.json', 'installer.log', 'result.txt'))
 ADMIN_MD = Path('/root/sui-admin.md')
 PANEL = 'http://127.0.0.1:2095'
@@ -554,7 +560,7 @@ def free_port(p, ipv6=False):
     except OSError:
         return False
 
-PROFILES = {'1':'VLESS + REALITY + Vision','2':'VLESS + REALITY','3':'Trojan + REALITY'}
+PROFILES = {'1':'VLESS + REALITY + Vision','2':'VLESS + REALITY','3':'Trojan + REALITY','4':'AnyTLS + REALITY'}
 
 def ask(prompt):
     try:
@@ -573,22 +579,199 @@ def valid_hostname(h):
             and all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',part)
                     for part in h.split('.')))
 
-def settings(ip):
-    print('\nS-UI 交互版本 · 按回车使用默认值，输入 q 退出')
+def protocol_user(s):
+    profile = s['profile']
+    if profile in ('3','4'):
+        proto = 'trojan' if profile=='3' else 'anytls'
+        return proto,dict(name=s['name'],password=s[proto+'_secret'])
+    user = dict(name=s['name'],uuid=s['uuid'])
+    if profile=='1':
+        user['flow'] = FLOW
+    return 'vless',user
+
+def new_secret(s):
+    for key,field in [('3','trojan_secret'),('4','anytls_secret')]:
+        if s['profile']==key and field not in s:
+            s[field] = secrets.token_hex(24)
+
+def choose_profile(current):
     for key,title in PROFILES.items():
-        print('  '+key+'. '+title+('（默认）' if key=='1' else ''))
+        print('  '+key+'. '+title+('  ← 当前选择' if key==current else ''))
+    print('  1、2 使用 VLESS，3、4 使用独立的节点密码。请确认客户端支持所选 REALITY 组合。')
     while True:
-        profile = ask('选择协议 [1]：') or '1'
+        profile = ask('协议编号 ['+current+']：') or current
         if profile in PROFILES:
-            break
-        print('请输入 1、2 或 3。')
+            return profile
+        print('请输入菜单中的编号。')
+
+def choose_port(ip,current=None):
+    default = str(current or 443)
     while True:
-        raw = ask('节点 TCP 端口 [443]：') or '443'
+        raw = ask('节点 TCP 端口 ['+default+']：') or default
         if re.fullmatch('[0-9]{1,5}',raw):
             port = int(raw)
-            if 1<=port<=65535 and port not in (2095,2096) and free_port(port,':' in ip):
-                return profile,port
-        print('端口无效、已被占用或由面板保留，请重新输入。')
+            if port==current or (1<=port<=65535 and port not in (2095,2096) and free_port(port,':' in ip)):
+                return port
+        print('端口不可用。请输入 1–65535 的空闲端口，避开 2095 和 2096。')
+
+def settings(ip):
+    print('\nS-UI 交互安装 · 回车使用默认值，q 退出')
+    return choose_profile('1'),choose_port(ip)
+
+def node_settings(s):
+    return {k:s[k] for k in ('profile','port','domain','mode')}
+
+def describe(s):
+    return '%s  |  TCP %d  |  %s' % (PROFILES[s['profile']],s['port'],s['domain'])
+
+def choose_changes(s):
+    print('\n当前节点  '+s['tag']+'  '+s['ip'])
+    print('当前配置  '+describe(s))
+    if ACTION=='refresh':
+        option = '3'
+    else:
+        print('\n  1. 切换协议     2. 修改端口     3. 更换域名')
+        print('  4. 同时修改     5. 查看当前导入链接')
+        if 'previous' in s:
+            print('  6. 恢复上次配置  '+describe(s['previous']))
+        print('  0. 退出         修改时回车保留原值，q 取消')
+        while True:
+            option = ask('选择操作 [0]：') or '0'
+            if option in ('0','1','2','3','4','5') or (option=='6' and 'previous' in s):
+                break
+            print('请输入菜单中的编号。')
+    if option=='0':
+        return None
+    new = dict(s)
+    if option=='5':
+        return new
+    if option=='6':
+        new.update(s['previous'])
+    if option in ('1','4'):
+        new['profile'] = choose_profile(s['profile'])
+    if option in ('2','4'):
+        new['port'] = choose_port(s['ip'],s['port'])
+    if option in ('3','4'):
+        if ACTION=='refresh':
+            new['domain'],new['mode'] = pick_domain(s['ip'],exclude=s['domain'])
+        else:
+            while True:
+                h = ask('握手域名 [回车保留，a 自动筛选，或直接输入域名]：').lower()
+                if not h or h==s['domain']:
+                    break
+                try:
+                    new['domain'],new['mode'] = select_domain(s['ip'],s['domain'],manual='' if h=='a' else h)
+                    break
+                except RuntimeError as e:
+                    print(str(e))
+    if node_settings(new)==node_settings(s):
+        print('配置未变。')
+        return None
+    print('\n修改前  '+describe(s)+'\n修改后  '+describe(new))
+    if new['port']!=s['port']:
+        print('请先在安全组和防火墙放行新端口。')
+    print('节点连接可能短暂中断，修改后请重新导入链接。面板账号和密码保持不变。')
+    if ask('确认应用？[y/N]：').lower() not in ('y','yes'):
+        print('已取消，未写入面板。')
+        return None
+    new_secret(new)
+    return new
+
+def edit_records(panel,old,new,listen,ids=None):
+    # 只接管原脚本独占的入站、客户端和 TLS。中断恢复时也只接受已知的过渡状态。
+    def rows(kind):
+        return panel.api(kind)[kind] or []
+    def one(items):
+        check(len(items)==1,'找不到唯一的脚本记录，未覆盖面板中的修改。')
+        return items[0]
+    inbounds = rows('inbounds')
+    inbound = one([r for r in inbounds if r['tag']==old['tag']])
+    iid,tid = inbound['id'],inbound['tls_id']
+    check([r['id'] for r in inbounds if r.get('tls_id')==tid]==[iid] and
+          not any(r.get('tls_id')==tid for r in rows('services')),'TLS 正在被其他入站或服务使用。')
+    client = one([c for c in rows('clients') if iid in (c.get('inbounds') or [])])
+    cid = client['id']
+    current = [iid,tid,cid]
+    check(ids is None or ids==current,'面板记录 ID 已改变，停止写入。')
+    detail = one(panel.api('clients?id='+str(cid))['clients'])
+    check(detail['name']==old['name'] and detail['enable'] and detail['inbounds']==[iid],
+          '客户端被禁用、改名或由多个入站共享。')
+    tls = one([t for t in rows('tls') if t['id']==tid])
+    row = one(panel.api('inbounds?id='+str(iid))['inbounds'])
+    def inbound_data(s):
+        return dict(id=iid,type=protocol_user(s)[0],enable=True,tag=s['tag'],listen=listen,
+                    listen_port=s['port'],tls_id=tid,
+                    addrs=[dict(server=s['ip'],server_port=s['port'],remark='')])
+    choices = [old,new] if ids else [old]
+    cfgs = [dict([protocol_user(v)]) for v in choices]
+    check(detail['config'] in cfgs+[dict(cfgs[0],**cfgs[-1]),dict(cfgs[-1],**cfgs[0])],
+          '客户端协议或凭据已在面板改动，停止写入。')
+    check(tls in [dict(tls_data(v,v['domain']),id=tid) for v in choices],
+          'TLS 配置与记录不符，停止写入。')
+    check({k:v for k,v in row.items() if k!='out_json'} in [inbound_data(v) for v in choices],
+          '入站包含其他设置，停止写入。')
+    return current,detail,row,tls
+
+def apply_records(panel,before,target,listen,ids):
+    def save(kind,data):
+        panel.api('save',dict(object=kind,action='edit',data=json.dumps(data)))
+    (iid,tid,cid),client,row,tls = edit_records(panel,before,target,listen,ids)
+    proto,user = protocol_user(target)
+    # 先补齐目标凭据，再切换原入站，最后清理旧协议。
+    config = dict(client['config'])
+    if config.get(proto)!=user:
+        config[proto] = user
+        save('clients',dict(client,config=config))
+    updated = dict(tls_data(target,target['domain']),id=tid)
+    if tls!=updated:
+        save('tls',updated)
+    if row['type']!=proto or row['listen_port']!=target['port']:
+        save('inbounds',dict(row,type=proto,listen_port=target['port'],out_json={},
+                             addrs=[dict(server=target['ip'],server_port=target['port'],remark='')]))
+    if len(config)>1:
+        client = panel.api('clients?id='+str(cid))['clients'][0]
+        check(client['config']==config and client['inbounds']==[iid],'切换期间客户端已变化。')
+        save('clients',dict(client,config={proto:user}))
+    link = configure(panel,target,listen)
+    wait_port(target['port'])
+    return link
+
+def recover_edit(panel,s,listen):
+    pending = s['editing']
+    original = dict(s)
+    del original['editing']
+    expected = dict(original,**pending['target'])
+    link = apply_records(panel,expected,original,listen,pending['ids'])
+    commit(original)
+    s.clear()
+    s.update(original)
+    print('已回读并恢复修改前的配置。')
+    return link
+
+def edit_node(panel,s,new,listen):
+    if new['port']!=s['port']:
+        check(free_port(new['port'],':' in s['ip']),'目标端口已被占用，保留原节点。')
+    ids = edit_records(panel,s,new,listen)[0]
+    for key in ('trojan_secret','anytls_secret'):
+        if key in new:
+            s[key] = new[key]
+    new['previous'] = node_settings(s)
+    s['editing'] = dict(target=node_settings(new),ids=ids)
+    commit(s)
+    try:
+        link = apply_records(panel,s,new,listen,ids)
+        commit(new)
+    except (Exception,KeyboardInterrupt) as error:
+        try:
+            recover_edit(panel,s,listen)
+        except (Exception,KeyboardInterrupt) as recovery:
+            raise RuntimeError('更新未完成且未能确认回退。请重新运行交互版以恢复，勿卸载或删除状态文件。') from recovery
+        raise RuntimeError('更新未完成，已恢复原配置。'+(str(error) if isinstance(error,RuntimeError) else type(error).__name__)) from error
+    s.clear()
+    s.update(new)
+    print('已更新原节点，面板账号和密码未修改。请重新导入最新链接。')
+    return link
+
 
 def pick_domain(ip,country='',exclude=''):
     while True:
@@ -614,8 +797,7 @@ def prepare():
     s = dict(version=VERSION, profile=profile, ip=ip, port=port, domain=domain, mode=mode, ranking=3,
              tag=tag, tls_name='Interactive-Reality-'+secrets.token_hex(3), name='u'+secrets.token_hex(12),
              uuid=str(uuid.uuid4()), sid=secrets.token_hex(8))
-    if profile=='3':
-        s['trojan_secret'] = secrets.token_hex(24)
+    new_secret(s)
     step('校验官方安装脚本并采用默认设置安装 S-UI '+VERSION)
     code = fetch('https://raw.githubusercontent.com/alireza0/s-ui/'+VERSION+'/install.sh', 200000)
     check(hashlib.sha256(code).hexdigest() == INSTALL_SHA, '安装脚本 SHA-256 不匹配，已停止。')
@@ -636,7 +818,7 @@ def credentials(s):
     text = re.sub(rb'\x1b\[[0-9;]*m', b'', LOG.read_bytes()).decode('utf-8','replace')
     for k,n in [('username',8),('password',24)]:
         matches = re.findall(r'(?m)^'+k+r':([a-zA-Z0-9+/]{'+str(n)+r'})\r?$',text)
-        check(len(matches)==1, '未找到唯一的首次安装凭据，请检查 /root/.sui-interactive/installer.log。')
+        check(len(matches)==1, '未找到唯一的首次安装凭据，请检查 '+str(LOG)+'。')
         s[k] = matches[0]
     check('reset admin credentials success' in text, '官方安装程序未确认设置账号成功，请检查私有日志。')
     commit(s)
@@ -718,8 +900,9 @@ def refresh_domain(panel,s):
 def configure(panel,s,listen):
     api = panel.api
     panel.verify_only = s.get('completed',False)
-    step('生成 REALITY 密钥并创建 TLS 配置')
+    step('核对 REALITY 密钥和 TLS 配置' if panel.verify_only else '生成 REALITY 密钥并创建 TLS 配置')
     if 'private' not in s:
+        check(not panel.verify_only,'原密钥记录缺失，停止修改。')
         keys = dict(x.split(': ',1) for x in api('keypairs?k=reality'))
         s['private'],s['pub'] = keys['PrivateKey'],keys['PublicKey']
         check(all(re.fullmatch('[A-Za-z0-9_-]{43}',v) for v in (s['private'],s['pub'])), '密钥生成失败。')
@@ -730,16 +913,9 @@ def configure(panel,s,listen):
     tls = panel.ensure('tls',wanted)
     check(tls['server']==server and tls['client']==wanted['client'],'TLS 配置已改变，停止以保护已有设置。')
     profile = s['profile']
-    step('创建 '+PROFILES[profile]+' 用户和 TCP 入站')
-    proto = 'trojan' if profile=='3' else 'vless'
-    if proto=='trojan':
-        identity = s['trojan_secret']
-        user = dict(name=s['name'],password=identity)
-    else:
-        identity = s['uuid']
-        user = dict(name=s['name'],uuid=identity)
-        if profile=='1':
-            user['flow'] = FLOW
+    step('核对 '+PROFILES[profile]+' 用户和 TCP 入站')
+    proto,user = protocol_user(s)
+    identity = user.get('uuid') or user['password']
     c = panel.ensure('clients',dict(name=s['name'],enable=True,config={proto:user},inbounds=[],links=[]))
     def detail():
         return api('clients?id='+str(c['id']))['clients'][0]
@@ -758,6 +934,8 @@ def configure(panel,s,listen):
     u = url.urlsplit(link)
     q = url.parse_qs(u.query)
     required = dict(type='tcp',security='reality',pbk=s['pub'],sid=s['sid'],sni=h,fp='chrome')
+    if proto=='anytls':
+        required.pop('type')
     if profile=='1':
         required['flow'] = FLOW
     else:
@@ -822,8 +1000,9 @@ def uninstall():
     with contextlib.closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as con:
         row = con.execute('SELECT config FROM clients WHERE name=?',(s['name'],)).fetchone()
         if s.get('completed'):
-            proto,field,secret = (('trojan','password',s.get('trojan_secret')) if s.get('profile')=='3'
-                                  else ('vless','uuid',s['uuid']))
+            proto = {'3':'trojan','4':'anytls'}.get(s.get('profile'),'vless')
+            field = 'uuid' if proto=='vless' else 'password'
+            secret = s.get('uuid' if proto=='vless' else proto+'_secret')
             check(row and secret and json.loads(row[0]).get(proto,{}).get(field)==secret,
                   '数据库与本脚本创建的节点不匹配，已停止卸载。')
         else:
@@ -880,12 +1059,15 @@ def uninstall():
 def main():
     check(sys.version_info >= (3,8), '需要 Python 3.8 或更新版本。')
     if ACTION=='uninstall':
+        check('editing' not in json.loads(STATE.read_text()),'请先运行交互版恢复未完成的修改。')
         return uninstall()
     check(ACTION=='install' or STATE.exists(),'没有可供更新的节点。')
     if STATE.exists():
         s = json.loads(STATE.read_text())
-        check(s['version']==VERSION and BINARY.is_file(), '上次安装未完成，请检查 /root/.sui-interactive/ 和服务状态。')
-        print('检测到交互版本。保留原协议、端口和密钥。需要换域名请运行 refresh。')
+        check(s['version']==VERSION and BINARY.is_file(), '上次安装未完成，请检查 '+str(BASE)+' 和服务状态。')
+        s.setdefault('profile','1')
+        check(s['profile'] in PROFILES,'不支持此安装记录中的协议。')
+        print('已识别'+('一键版本' if BASE.name=='.sui-auto' else '交互版本')+'，使用现有面板和账号。')
     else:
         check(not LOG.exists(), '存在未处理的安装日志，已停止。')
         s = prepare()
@@ -900,11 +1082,26 @@ def main():
     try:
         step('保存已验证的面板登录信息')
         save_admin_md(s)
-        if ACTION=='refresh' or 'pending' in s:
-            step('重新筛选握手域名并更新原节点')
-            refresh_domain(panel,s)
-        link = configure(panel,s,'::' if ':' in s['ip'] else '0.0.0.0')
-        wait_port(s['port'])
+        listen = '::' if ':' in s['ip'] else '0.0.0.0'
+        if 'editing' in s:
+            step('恢复被中断的修改')
+            link = recover_edit(panel,s,listen)
+        elif 'pending' in s or not s.get('completed'):
+            if 'pending' in s:
+                refresh_domain(panel,s)
+            link = configure(panel,s,listen)
+            wait_port(s['port'])
+        else:
+            check(s.get('private') and s.get('pub'),'原节点密钥缺失，已停止。')
+            link = configure(panel,s,listen)
+            new = choose_changes(s)
+            if new is None:
+                return
+            if new!=s:
+                step('更新原节点并验证')
+                link = edit_node(panel,s,new,listen)
+            else:
+                wait_port(s['port'])
     finally:
         with contextlib.suppress(Exception):
             panel.api('logout')
@@ -941,7 +1138,7 @@ if __name__=='__main__':
         msg = str(e) if isinstance(e,RuntimeError) else type(e).__name__
         print('失败（'+stage+'）：'+msg, file=sys.stderr)
         if STATE.exists():
-            print('已保留 /root/.sui-interactive/ 下的私有记录。请勿公开日志或状态文件。',file=sys.stderr)
+            print('已保留 '+str(BASE)+' 下的私有记录。请勿公开日志或状态文件。',file=sys.stderr)
         sys.exit(1)
 PY
 }
