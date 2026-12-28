@@ -481,14 +481,34 @@ def fastest(hosts,visit,sample):
                 return winner
     raise RuntimeError('本次当地前 20 名候选均未通过网页和握手复测，未修改配置。请稍后重试。')
 
+PREFERRED = ('addons.mozilla.org','tesla.com')
+FINGERPRINTS = ('edge','qq','360','safari')
+
+def preferred_domain(sample,exclude):
+    def measure(host):
+        times = []
+        for _ in range(3):
+            result = sample(host)
+            if result is not None:
+                times.append(result[0])
+        return host,times
+    ranked = []
+    with futures.ThreadPoolExecutor(max_workers=2) as pool:
+        for host,times in pool.map(measure,PREFERRED):
+            if not times:
+                print('   '+host+'  0/3 次握手成功')
+                continue
+            mean = sum(times)/len(times)
+            skipped = root_of(host)==root_of(exclude)
+            print('   %s  %d/3 次握手成功，平均 %.1f ms%s' %
+                  (host,len(times),mean,'（当前域名，跳过）' if skipped else ''))
+            if not skipped:
+                ranked.append((mean,-len(times),host))
+    if ranked:
+        mean,_,host = min(ranked)
+        return host,'内置域名 · 平均握手 %.1f ms' % mean
+
 def select_domain(ip,exclude='',country=''):
-    if not country:
-        country,_ = node_location(ip,'')
-        if not country:
-            current,cc = locate()
-            if current==ip:
-                country = cc
-    hosts,ranks = candidates(country,exclude)
     ctx = ssl.create_default_context()
     ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_3
     ctx.set_alpn_protocols(['h2'])
@@ -510,6 +530,19 @@ def select_domain(ip,exclude='',country=''):
                         return round(1000*(time.monotonic()-t),1),h,dest
         except (OSError,ValueError,StopIteration):
             pass
+    print('   并行测试内置域名，每站 3 次 TCP + TLS 握手')
+    preferred = preferred_domain(sample,exclude)
+    if preferred:
+        print('   已选择 '+preferred[0])
+        return preferred
+    print('   没有可选的内置域名，开始按地区榜单筛选。')
+    if not country:
+        country,_ = node_location(ip,'')
+        if not country:
+            current,cc = locate()
+            if current==ip:
+                country = cc
+    hosts,ranks = candidates(country,exclude)
     def visit(base):
         h,path = base,'/'
         seen = set()
@@ -559,6 +592,7 @@ def prepare():
     step('选择 REALITY 握手域名')
     domain, mode = select_domain(ip,'',country)
     s = dict(version=VERSION, ip=ip, port=port, domain=domain, mode=mode, ranking=3,
+             fingerprint=secrets.choice(FINGERPRINTS),
              tag=tag, tls_name='VLESS-Reality-'+secrets.token_hex(3), name='u'+secrets.token_hex(12),
              uuid=str(uuid.uuid4()), sid=secrets.token_hex(8))
     step('校验官方安装脚本并采用默认设置安装 S-UI '+VERSION)
@@ -619,11 +653,17 @@ class Panel:
         check(len(items)==1,kind+' 回读失败或名称重复。')
         return items[0]
 
+def fingerprint(s):
+    # 旧版记录没有该字段，保留其原有的 Chrome 指纹。
+    fp = s.get('fingerprint','chrome')
+    check(fp in FINGERPRINTS or fp=='chrome','安装记录中的浏览器指纹无效。')
+    return fp
+
 def tls_data(s,h):
     reality = dict(enabled=True, handshake=dict(server=h,server_port=443),
                    private_key=s['private'],short_id=[s['sid']])
     server = dict(enabled=True,server_name=h,reality=reality)
-    client = dict(utls=dict(enabled=True,fingerprint='chrome'),reality=dict(public_key=s['pub']))
+    client = dict(utls=dict(enabled=True,fingerprint=fingerprint(s)),reality=dict(public_key=s['pub']))
     return dict(name=s.get('tls_name',s['tag']),server=server,client=client)
 
 def refresh_domain(panel,s):
@@ -644,7 +684,8 @@ def refresh_domain(panel,s):
         check(row==old or ('pending' in s and row==dict(tls_data(s,s['pending'][0]),id=row['id'])),
               '原 TLS 配置已手动修改，已停止。')
     # 旧版本更新中断，先核对面板，再按当地排名重选。
-    if 'pending' in s and (s.get('pending_local')!=3 or listed(s['pending'][0])):
+    if 'pending' in s and (s.get('pending_local')!=3 or
+                           (s['pending'][0] not in PREFERRED and listed(s['pending'][0]))):
         pending = s.pop('pending')
         if row and row!=old:
             s['domain'],s['mode'] = pending
@@ -655,7 +696,7 @@ def refresh_domain(panel,s):
         s['pending_local'] = 3
         commit(s)
     new,mode = s['pending']
-    check(site_ok(new),'新域名不符合名称规则。')
+    check(new in PREFERRED or site_ok(new),'新域名不符合名称规则。')
     if row:
         updated = dict(tls_data(s,new),id=row['id'])
         if row!=updated:
@@ -701,7 +742,7 @@ def configure(panel,s,listen):
     link = next((v['uri'] for v in actual['links'] if v.get('type')=='local' and v.get('remark')==s['tag']),'')
     u = url.urlsplit(link)
     q = url.parse_qs(u.query)
-    required = dict(type='tcp',security='reality',pbk=s['pub'],sid=s['sid'],flow=FLOW,sni=h,fp='chrome')
+    required = dict(type='tcp',security='reality',pbk=s['pub'],sid=s['sid'],flow=FLOW,sni=h,fp=fingerprint(s))
     check(u.scheme=='vless' and u.hostname==ip and u.port==port and u.username==s['uuid']
           and all(q.get(k)==[v] for k,v in required.items()), '分享链接参数校验失败。')
     check(url.unquote(u.fragment)==s['tag'], '客户端显示名与入站名称不一致。')
@@ -826,7 +867,7 @@ def main():
     if STATE.exists():
         s = json.loads(STATE.read_text())
         check(s['version']==VERSION and BINARY.is_file(), '上次安装未完成，请检查 /root/.sui-auto/ 和服务状态。')
-        print('检测到本脚本的安装记录。保留账号和节点密钥，重新核对当地网站。')
+        print('检测到安装记录。保留账号、节点密钥和浏览器指纹，重新测速选站。')
     else:
         check(not LOG.exists(), '存在未处理的安装日志，已停止。')
         s = prepare()
@@ -856,7 +897,8 @@ def main():
                '入站及客户端名称  '+s['tag']+'\n'
                '节点              '+('['+ip+']' if ':' in ip else ip)+':'+str(s['port'])+' TCP\n'
                '握手网站          https://'+s['domain']+'/\n'
-               '网站内容          '+s['mode']+'\n'
+               '域名选择          '+s['mode']+'\n'
+               '浏览器指纹        '+fingerprint(s)+'\n'
                '客户端导入链接\n'+link+'\n')
     write(RESULT,summary)
     s['completed'] = True
