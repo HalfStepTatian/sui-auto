@@ -2,7 +2,7 @@
 # S-UI v1.7.1 | Alpine + OpenRC / Debian / Ubuntu | bash sui-auto.sh
 # 可选：SUI_IP=公网IP SUI_PORT=8443 bash sui-auto.sh
 # bash sui-auto.sh --refresh-domain  重新筛选已安装节点的域名
-# bash sui-auto.sh --uninstall       停止并卸载，备份至 /root
+# bash sui-auto.sh --uninstall       永久删除整个面板及数据，不备份
 # 先读完整个命令块，防止管道传输中断后执行残缺脚本。
 {
 set -Eeuo pipefail
@@ -786,7 +786,7 @@ def wait_port(port):
     raise RuntimeError('S-UI 未监听 TCP '+str(port)+'，请检查 '+SERVICE_HINT+'。')
 
 def uninstall():
-    import shutil, sqlite3, tempfile
+    import shutil, sqlite3
     step('核对本脚本的安装记录、服务和数据库')
     app = BINARY.parent
     db = app/'db'/'s-ui.db'
@@ -810,9 +810,15 @@ def uninstall():
                   (s['username'],)).fetchone(),'无法核对安装中的面板身份。')
     check(not app.is_mount() and not (app/'db').is_mount() and not BASE.is_mount(),
           '安装路径为挂载点，停止自动卸载。')
-    backup = Path(tempfile.mkdtemp(prefix='sui-backup-'+time.strftime('%Y%m%d-%H%M%S-'),dir=str(BASE.parent)))
-    backup.chmod(0o700)
-    print('   备份目录：'+str(backup))
+    def check_mounts():
+        # 递归删除前排除子挂载和同一文件系统的绑定挂载。
+        roots = tuple(str(p) for p in (app,BASE))
+        for line in Path('/proc/self/mountinfo').read_bytes().splitlines():
+            target = os.fsdecode(line.split()[4])
+            check(not any(target==root or target.startswith(root+'/') for root in roots),
+                  '安装目录内存在挂载点，停止卸载。')
+    check_mounts()
+    print('   将永久删除整个 S-UI 面板、所有节点和安装记录，不创建备份。')
     step('停止 S-UI 并取消开机启动')
     def run(*args):
         check(subprocess.run(args).returncode==0,'命令失败：'+' '.join(args))
@@ -833,28 +839,26 @@ def uninstall():
         if not running():
             break
         time.sleep(0.5)
-    check(not running(),'S-UI 进程未退出，未移动数据库。')
-    step('归档面板数据、登录信息和安装记录')
-    def archive(path,filename):
-        shutil.move(str(path),str(backup/filename))
-    # 保留数据库和自定义文件，仅移除官方可执行文件。
-    archive(unit,'openrc-s-ui' if OPENRC else 's-ui.service')
-    if not OPENRC:
-        run('systemctl','daemon-reload')
-    if menu.is_file() and (app/'s-ui.sh').is_file() and menu.read_bytes()==(app/'s-ui.sh').read_bytes():
-        archive(menu,'s-ui-menu.sh')
+    check(not running(),'S-UI 进程未退出，未删除数据库。')
+    check_mounts()
+    step('永久删除面板数据、登录信息和安装记录')
+    script = app/'s-ui.sh'
+    if menu.is_file() and not script.is_symlink() and script.is_file() and menu.read_bytes()==script.read_bytes():
+        menu.unlink()
     if OPENRC:
         log = Path('/var/log/s-ui.log')
         if not log.is_symlink() and log.is_file():
-            archive(log,'s-ui.log')
+            log.unlink()
     if s.get('username') and s.get('password'):
         for md in (ADMIN_MD,ADMIN_MD.with_name('sui-admin-auto.md')):
             if not md.is_symlink() and md.is_file() and md.stat().st_size<4096 and md.read_bytes() in (admin_markdown(s),legacy_admin_markdown(s)):
-                archive(md,md.name)
-    archive(app,'panel')
-    archive(BASE,'installer')
-    (backup/'panel'/'sui').unlink()
-    print('S-UI 已卸载。数据库和凭据备份在 '+str(backup)+'（仅 root 可访问）。')
+                md.unlink()
+    shutil.rmtree(app)
+    unit.unlink()
+    if not OPENRC:
+        run('systemctl','daemon-reload')
+    shutil.rmtree(BASE)
+    print('S-UI 已卸载，未创建备份。')
 
 def main():
     check(sys.version_info >= (3,8), '需要 Python 3.8 或更新版本。')

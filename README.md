@@ -16,7 +16,9 @@ bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/HalfStepTatian
 bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-auto/main/sui-auto.sh | bash -s refresh'
 ```
 
-### 一键卸载（停止整个面板并备份）
+### 一键卸载（永久删除整个面板，不备份）
+
+**执行后立即删除所有节点、账号和数据库，无需再次确认，无法通过脚本恢复。**
 
 ```bash
 bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-auto/main/sui-auto.sh | bash -s uninstall'
@@ -142,4 +144,5 @@ bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/HalfStepTatian
 > [!CAUTION]
 > 该操作会停止并移除本脚本安装的整个 S-UI 面板，面板上的其他节点也会停止服务。请先确认没有其他用户依赖它。
 
-脚本核对安装记录和数据库后，将数据库、配置及登录记录等移至 `/root/sui-backup-*/`。具体目录见卸载输出，请妥善保管备份。
+- **一键版**核对安装记录和数据库后，直接删除 `/usr/local/s-ui/` 和 `/root/.sui-auto/` 内的全部内容（包括自定义文件），移除服务、匹配的菜单脚本和登录文档，以及 OpenRC 的面板日志。不创建备份，不清理以前的备份或手动下载的 `/root/sui-auto.sh`。
+- **交互版**仍将数据库、配置及登录记录等移至 `/root/sui-backup-*/`。具体目录见卸载输出。
