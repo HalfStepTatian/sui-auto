@@ -37,6 +37,7 @@ from pathlib import Path
 
 BASE = Path('/root/.sui-auto')
 STATE, LOG, RESULT = (BASE / n for n in ('state.json', 'installer.log', 'result.txt'))
+ADMIN_MD = Path('/root/sui-admin.md')
 PANEL = 'http://127.0.0.1:2095'
 BINARY = Path('/usr/local/s-ui/sui')
 VERSION = 'v1.7.1'
@@ -62,6 +63,30 @@ def write(path, data):
 
 def commit(s):
     write(STATE, json.dumps(s, indent=2) + '\n')
+
+def save_admin_md(s):
+    content = ('# S-UI 面板登录信息\n\n'
+               '- 面板地址（通过 SSH 隧道） ' + PANEL + '/app/\n'
+               '- 管理账号 `' + s['username'] + '`\n'
+               '- 管理密码 `' + s['password'] + '`\n\n'
+               '在本地电脑运行以下命令，并保持连接。\n\n'
+               '```bash\nssh -N -L 2095:127.0.0.1:2095 root@' + s['ip'] + '\n```\n\n'
+               '请妥善保管此文件。手动修改密码后，此处记录不会自动更新。\n')
+    # 只新建文件，保留用户已有的同名文档。进程 umask 为 077。
+    payload = content.encode('utf-8')
+    for path in (ADMIN_MD, ADMIN_MD.with_name('sui-admin-auto.md')):
+        try:
+            with path.open('xb') as f:
+                path.chmod(0o600)
+                f.write(payload)
+        except FileExistsError:
+            if (path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1
+                    or path.stat().st_size != len(payload) or path.read_bytes() != payload):
+                continue
+            path.chmod(0o600)
+        print('面板登录信息已保存到 '+str(path)+'（600，仅 root 可读写）。')
+        return
+    raise RuntimeError('登录信息文件重名，已保留原文件。请检查 /root/sui-admin*.md。')
 
 def fetch(address, limit, timeout=20, family=''):
     cmd = ['curl', '-q', '-fsSL', '--proto', '=https', '--noproxy', '*',
@@ -376,6 +401,8 @@ def main():
     panel = Panel()
     panel.api('login',{'user':s['username'],'pass':s['password']})
     try:
+        step('保存已验证的面板登录信息')
+        save_admin_md(s)
         link = configure(panel,s,'::' if ':' in s['ip'] else '0.0.0.0')
         wait_port(s['port'])
     finally:
