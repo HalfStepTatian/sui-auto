@@ -487,26 +487,45 @@ FINGERPRINTS = ('edge','qq','360','safari')
 def preferred_domain(sample,exclude):
     def measure(host):
         times = []
+        errors = []
         for _ in range(3):
-            result = sample(host)
+            result = sample(host,errors=errors)
             if result is not None:
                 times.append(result[0])
-        return host,times
+        return host,times,errors
     ranked = []
     with futures.ThreadPoolExecutor(max_workers=2) as pool:
-        for host,times in pool.map(measure,PREFERRED):
-            if not times:
-                print('   '+host+'  0/3 次握手成功')
-                continue
-            mean = sum(times)/len(times)
+        for host,times,errors in pool.map(measure,PREFERRED):
             skipped = root_of(host)==root_of(exclude)
-            print('   %s  %d/3 次握手成功，平均 %.1f ms%s' %
-                  (host,len(times),mean,'（当前域名，跳过）' if skipped else ''))
-            if not skipped:
-                ranked.append((mean,-len(times),host))
+            msg = '   %s  %d/3 次握手成功' % (host,len(times))
+            if times:
+                mean = sum(times)/len(times)
+                msg += '，平均 %.1f ms' % mean
+                if not skipped:
+                    ranked.append((mean,-len(times),host))
+            print(msg+('（当前域名，跳过）' if skipped else ''))
+            for reason in dict.fromkeys(errors):
+                print('      失败 %d 次：%s' % (errors.count(reason),reason))
     if ranked:
         mean,_,host = min(ranked)
         return host,'内置域名 · 平均握手 %.1f ms' % mean
+
+def probe_reason(stage,exc):
+    if isinstance(exc,ssl.SSLCertVerificationError):
+        return '证书验证失败：'+(getattr(exc,'verify_message',None) or '信任链或域名不匹配')
+    if isinstance(exc,(socket.timeout,TimeoutError)):
+        return stage+'超时'
+    if isinstance(exc,ConnectionRefusedError):
+        return stage+'被拒绝'
+    if isinstance(exc,ConnectionResetError):
+        return stage+'时连接被重置'
+    if isinstance(exc,ssl.SSLEOFError):
+        return stage+'时连接提前关闭'
+    if isinstance(exc,ssl.SSLError):
+        return stage+'失败：'+(getattr(exc,'reason',None) or str(exc))
+    if isinstance(exc,ValueError):
+        return str(exc)
+    return stage+'失败：'+(exc.strerror or str(exc))
 
 def select_domain(ip,exclude='',country=''):
     ctx = ssl.create_default_context()
@@ -517,19 +536,34 @@ def select_domain(ip,exclude='',country=''):
     webctx.set_alpn_protocols(['http/1.1'])
     def resolve(h):
         addrs = socket.getaddrinfo(h,443,type=socket.SOCK_STREAM)
-        if not addrs or any(not public(a[4][0]) or a[4][0] == ip for a in addrs):
-            raise ValueError('address')
-        return next(a[4][0] for a in addrs if (':' in a[4][0]) == (':' in ip))
-    def sample(h,dest=None):
+        if not addrs:
+            raise ValueError('DNS 未返回地址')
+        if any(not public(a[4][0]) for a in addrs):
+            raise ValueError('DNS 返回非公网地址，已跳过')
+        if any(a[4][0]==ip for a in addrs):
+            raise ValueError('DNS 指向 VPS 自身，已跳过')
+        for a in addrs:
+            if (':' in a[4][0]) == (':' in ip):
+                return a[4][0]
+        raise ValueError('DNS 未返回与 VPS 匹配的 '+('IPv6' if ':' in ip else 'IPv4')+' 地址')
+    def sample(h,dest=None,errors=None):
+        stage = 'DNS 解析'
         try:
             dest = dest or resolve(h)
+            stage = 'TCP 443 连接'
             t = time.monotonic()
             with socket.create_connection((dest,443),timeout=3) as conn:
+                stage = 'TLS 1.3 握手'
                 with ctx.wrap_socket(conn,server_hostname=h) as tls:
                     if tls.selected_alpn_protocol() == 'h2':
                         return round(1000*(time.monotonic()-t),1),h,dest
-        except (OSError,ValueError,StopIteration):
-            pass
+                    raise ValueError('ALPN 未协商到 HTTP/2 (h2)')
+        except (OSError,ValueError) as exc:
+            reason = probe_reason(stage,exc)
+            if errors is not None:
+                errors.append(reason)
+            else:
+                print('   '+h+' 测速失败：'+reason)
     print('   并行测试内置域名，每站 3 次 TCP + TLS 握手')
     preferred = preferred_domain(sample,exclude)
     if preferred:
@@ -546,12 +580,15 @@ def select_domain(ip,exclude='',country=''):
     def visit(base):
         h,path = base,'/'
         seen = set()
+        stage = '首页检查'
         try:
             for _ in range(3):
                 if (h,path) in seen or listed(h):
                     return None
                 seen.add((h,path))
+                stage = 'DNS 解析'
                 addr = resolve(h)
+                stage = 'HTTPS 首页请求'
                 page,location = read_homepage(h,addr,webctx,path)
                 if page:
                     first = sample(h,addr)
@@ -563,7 +600,10 @@ def select_domain(ip,exclude='',country=''):
                 if not target:
                     return None
                 h,path = target
-        except (OSError,ValueError,StopIteration,http.client.HTTPException,AssertionError):
+        except (OSError,ValueError) as exc:
+            print('   '+h+' 检查失败：'+probe_reason(stage,exc))
+            return None
+        except (StopIteration,http.client.HTTPException,AssertionError):
             return None
     h,category,title,path = fastest(hosts,visit,sample)
     mode = '%s | %s | NetAPI %s 综合第 %d 名（%s） | https://%s%s' % (
@@ -654,9 +694,8 @@ class Panel:
         return items[0]
 
 def fingerprint(s):
-    # 旧版记录没有该字段，保留其原有的 Chrome 指纹。
-    fp = s.get('fingerprint','chrome')
-    check(fp in FINGERPRINTS or fp=='chrome','安装记录中的浏览器指纹无效。')
+    fp = s.get('fingerprint')
+    check(fp in FINGERPRINTS,'浏览器指纹必须为 edge、qq、360 或 safari。')
     return fp
 
 def tls_data(s,h):
@@ -675,19 +714,32 @@ def refresh_domain(panel,s):
         return rows[0] if rows else None
     row = current()
     check(row or not s.get('completed'),'找不到原 TLS 配置，未修改。')
+    saved_fp = s.get('fingerprint')
+    panel_fp = None
     if row:
         users = [x['tag'] for x in api('inbounds')['inbounds'] or [] if x['tls_id']==row['id']]
         shared = any(x.get('tls_id')==row['id'] for x in api('services')['services'] or [])
         check(not shared and (users==[s['tag']] or (not users and not s.get('completed'))),
               '该 TLS 配置正在被其他入站或服务使用，已停止。')
+        client = row.get('client') or {}
+        utls = client.get('utls') or {}
+        panel_fp = utls.get('fingerprint')
+    # 优先沿用面板中已合规的指纹，避免重跑时改变有效链接。
+    fp = panel_fp if panel_fp in FINGERPRINTS else saved_fp
+    if fp not in FINGERPRINTS:
+        fp = secrets.choice(FINGERPRINTS)
+    s['fingerprint'] = fp
+    if row:
+        # 只允许修复指纹差异，仍严格核对密钥、域名和其他 TLS 参数。
+        normalized = dict(row,client=dict(client,utls=dict(utls,enabled=True,fingerprint=fp)))
         old = dict(tls_data(s,s['domain']),id=row['id'])
-        check(row==old or ('pending' in s and row==dict(tls_data(s,s['pending'][0]),id=row['id'])),
+        check(normalized==old or ('pending' in s and normalized==dict(tls_data(s,s['pending'][0]),id=row['id'])),
               '原 TLS 配置已手动修改，已停止。')
     # 旧版本更新中断，先核对面板，再按当地排名重选。
     if 'pending' in s and (s.get('pending_local')!=3 or
                            (s['pending'][0] not in PREFERRED and listed(s['pending'][0]))):
         pending = s.pop('pending')
-        if row and row!=old:
+        if row and normalized!=old:
             s['domain'],s['mode'] = pending
         commit(s)
     # 在写 API 前保存意图，断线后可以通过回读判断更新是否生效。
@@ -701,12 +753,14 @@ def refresh_domain(panel,s):
         updated = dict(tls_data(s,new),id=row['id'])
         if row!=updated:
             api('save',dict(object='tls',action='edit',data=json.dumps(updated)))
-            check(current()==updated,'新域名回读失败，重新运行可核对实际配置。')
+            check(current()==updated,'域名或指纹回读失败，重新运行可核对实际配置。')
     changed = new!=s['domain']
     s.update(domain=new,mode=mode,ranking=3)
     s.pop('pending_local',None)
     del s['pending']
     commit(s)
+    if saved_fp!=fp or (row and (panel_fp!=fp or not utls.get('enabled'))):
+        print('   已同步浏览器指纹为 '+fp+'，请重新导入最新链接。')
     print('   已更换握手域名，请重新导入最新链接。' if changed else '   复测后继续使用原握手域名。')
 
 def configure(panel,s):
@@ -872,7 +926,7 @@ def main():
     if STATE.exists():
         s = json.loads(STATE.read_text())
         check(s['version']==VERSION and BINARY.is_file(), '上次安装未完成，请检查 /root/.sui-auto/ 和服务状态。')
-        print('检测到安装记录。保留账号、节点密钥和浏览器指纹，重新测速选站。')
+        print('检测到安装记录。保留账号和节点密钥，核对浏览器指纹并重新测速选站。')
     else:
         check(not LOG.exists(), '存在未处理的安装日志，已停止。')
         s = prepare()
@@ -887,7 +941,8 @@ def main():
     try:
         step('保存已验证的面板登录信息')
         save_admin_md(s)
-        if ACTION=='refresh' or 'pending' in s or s.get('completed') or s.get('ranking')!=3:
+        if (ACTION=='refresh' or 'pending' in s or s.get('completed') or s.get('ranking')!=3
+                or s.get('fingerprint') not in FINGERPRINTS):
             step('重新筛选握手域名并更新原节点')
             refresh_domain(panel,s)
         link = configure(panel,s)
