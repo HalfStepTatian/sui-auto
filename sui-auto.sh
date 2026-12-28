@@ -3,6 +3,8 @@
 # 可选：SUI_IP=公网IP SUI_PORT=8443 bash sui-auto.sh
 # bash sui-auto.sh --refresh-domain  重新筛选已安装节点的域名
 # bash sui-auto.sh --uninstall       停止并卸载，备份至 /root
+# 先读完整个命令块，防止管道传输中断后执行残缺脚本。
+{
 set -Eeuo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export DEBIAN_FRONTEND=noninteractive SUI_LANG=en LC_ALL=C.UTF-8
@@ -12,8 +14,8 @@ die() { printf '错误：%s\n' "$*" >&2; exit 1; }
 [[ $EUID == 0 ]] || die '需要 root 权限，请用 sudo bash sui-auto.sh。'
 case "${1:-}" in
     ''|--install) export SUI_ACTION=install ;;
-    --refresh-domain) export SUI_ACTION=refresh ;;
-    --uninstall) export SUI_ACTION=uninstall ;;
+    refresh|--refresh-domain) export SUI_ACTION=refresh ;;
+    uninstall|--uninstall) export SUI_ACTION=uninstall ;;
     *) die '用法：bash sui-auto.sh [--install|--refresh-domain|--uninstall]' ;;
 esac
 [[ $# -le 1 ]] || die '只接受一个操作参数。'
@@ -71,6 +73,7 @@ exec python3 -I -u - <<'PY'
 import concurrent.futures as futures
 import contextlib, hashlib, http.cookiejar, io, ipaddress, json, os, re, secrets
 import socket, ssl, subprocess, sys, time, urllib.parse as url, urllib.request as web
+import http.client, html.parser, unicodedata
 import uuid, zipfile
 from pathlib import Path
 
@@ -205,91 +208,242 @@ def node_location(ip, country):
         pass
     return country, names.get(country, country) or 'VLESS-Reality-'+secrets.token_hex(3)
 
-def hot_domains():
-    raw = fetch('https://tranco-list.eu/top-1m.csv.zip', 24000000, 45)
+# 只接受无地区后缀和地区前缀的完整网站名称。中文简介用于辨认首页。
+# 实际候选取自在线 Tranco 列表，未入榜、进入前十万或无法验证正文的站点都不用。
+CATEGORIES = {
+    '游戏': {
+        'www.openra.net':'即时战略游戏',
+        'play0ad.com':'古代文明策略游戏',
+        'supertuxkart.net':'卡丁车赛车游戏',
+        'www.hedgewars.org':'回合制策略游戏',
+        'www.teeworlds.com':'多人动作游戏',
+        'playdead.com':'独立游戏工作室',
+        'subsetgames.com':'独立策略游戏',
+        'www.supergiantgames.com':'动作角色扮演游戏',
+        'www.hollowknight.com':'空洞骑士游戏介绍',
+        'www.celestegame.com':'蔚蓝平台跳跃游戏',
+        'www.slimerancher.com':'史莱姆牧场游戏介绍',
+        'www.planetcoaster.com':'过山车主题公园模拟游戏',
+        'www.planetzoogame.com':'动物园经营模拟游戏',
+        'www.thelongdark.com':'生存冒险游戏',
+        'astroneer.space':'太空探索游戏',
+        'www.catan.com':'卡坦岛桌游',
+        'www.daysofwonder.com':'桌游作品与规则',
+        'www.boardgamequest.com':'桌游介绍和评测',
+        'stonemaiergames.com':'策略桌游与扩展包',
+    },
+    '购物': {
+        'nuphy.com':'机械键盘与配件',
+        'mechanicalkeyboards.com':'机械键盘商城',
+        'novelkeys.com':'键帽与键盘配件',
+        'www.gloriousgaming.com':'游戏外设',
+        'www.iam8bit.com':'游戏周边和唱片',
+        'www.tombihn.com':'背包和旅行用品',
+        'missionworkshop.com':'背包和户外服饰',
+        'fieldnotesbrand.com':'笔记本和文具',
+        'www.gouletpens.com':'钢笔和墨水',
+        'goldspot.com':'钢笔和书写用品',
+        'cultpens.com':'文具和绘画用品',
+        'yosekastationery.com':'纸品和文具',
+        'www.lemsshoes.com':'鞋履商城',
+        'www.tentree.com':'休闲服饰',
+        'teeturtle.com':'服饰和玩偶',
+        'www.miniaturemarket.com':'桌游和模型商城',
+        'dukecannon.com':'个人护理用品',
+        'www.tomtoc.com':'电脑包和收纳配件',
+        'www.shopmoment.com':'摄影器材与配件',
+    },
+    '汽车介绍': {
+        'www.carfolio.com':'车型参数与性能资料',
+        'www.ultimatecarpage.com':'经典车型和跑车资料',
+        'silodrome.com':'经典汽车与收藏车故事',
+        'www.speedhunters.com':'汽车文化和改装车',
+        'petrolicious.com':'经典汽车与车主故事',
+        'www.automobile-catalog.com':'汽车规格和车型资料',
+        'gtspirit.com':'跑车新闻与试驾',
+        'www.pagani.com':'帕加尼跑车车型',
+        'www.koenigsegg.com':'科尼赛克跑车与技术',
+        'www.rimac-automobili.com':'电动跑车与技术',
+        'morgan-motor.com':'摩根跑车车型',
+        'caterhamcars.com':'轻量化跑车介绍',
+        'singervehicledesign.com':'经典跑车修复设计',
+        'www.hennesseyperformance.com':'高性能汽车与改装',
+        'www.brabus.com':'高性能改装车',
+        'www.carbodydesign.com':'汽车设计与概念车',
+    },
+}
+REVIEWED = {h:(category,desc) for category,sites in CATEGORIES.items() for h,desc in sites.items()}
+
+def ranked_sites():
+    raw = fetch('https://tranco-list.eu/top-1m.csv.zip',24000000,45)
+    ranks = {}
+    by_name = {}
+    for host in REVIEWED:
+        for name in (host,host[4:] if host.startswith('www.') else host):
+            by_name[name.encode('ascii')] = host
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
         info = z.getinfo('top-1m.csv')
-        check(info.file_size < 80000000, '排名文件过大。')
+        check(info.file_size < 80000000,'排名文件过大。')
         with z.open(info) as f:
-            hot = set()
-            for i in range(1,100001):
-                n, name = f.readline(512).decode().strip().split(',',1)
-                check(int(n) == i, '排名文件格式异常。')
-                hot.add(name.lower())
-            return hot
+            number = 0
+            for number,line in enumerate(f,1):
+                n,sep,name = line.strip().partition(b',')
+                if not sep or len(line)>512 or int(n)!=number or number>1000000:
+                    raise ValueError('rank')
+                h = by_name.get(name.lower())
+                if h:
+                    ranks.setdefault(h,number)
+            check(number==1000000,'Tranco 排名文件不完整。')
+    return {h:n for h,n in ranks.items() if n>100000}
 
-# 只接受已检查的完整主机名，禁止拼接地区前缀、机房代号或地域后缀。
-# 这些名称仍须通过实时镜像目录、Tranco 和本机 TLS 测试。
-REVIEWED = frozenset("""
-arch-mirror.wtako.net arch.alhp.dev arch.goober.cloud arch.hugeblank.dev
-arch.ljkx.org arch.s-levi.com arch.unixpeople.org arch.yhtez.xyz arch.yourlabs.org
-archlinux-mirror.techticity.com archlinux.doridian.net archlinux.roshak.xyz
-archlinux.mirror.server24.net archlinux.mirror.wearetriple.com archmirror1.octyl.net
-cdnmirror.com ftpmirror.infania.net mirror.alldaydev.com mirror.alwyzon.net
-mirror.citrahost.com mirror.clientvps.com mirror.colonelhosting.com mirror.cosmiclinux.com
-mirror.cspacehostings.com mirror.famaserver.com mirror.freedif.org mirror.funami.tech
-mirror.givebytes.net mirror.group.one mirror.hemino.net mirror.hosthink.net
-mirror.kalem.dev mirror.keiminem.com mirror.limda.net mirror.lyrahosting.com
-mirror.mangohost.net mirror.marcusn.net mirror.moson.org mirror.osbeck.com
-mirror.pilotfiber.com mirror.pseudoform.org mirror.raiolanetworks.com mirror.server.net
-mirror.sinirlan.net mirror.siwoo.org mirror.spicernetworks.net mirror.sunred.org
-mirror.trapmaid.org mirror.verinomi.com mirror.xenyth.net mirror.zyner.org
-mirror2.evolution-host.com mirrors.cat.net mirrors.logal.dev mirrors.nxtgen.com
-mirrors.nxthost.com mirrors.ostentiaz.net mirrors.pidginhost.com mirrors.purring.online
-mirrors.vpspulse.com yonderly.org zxcvfdsa.com
-""".split())
-
-def candidates(ipv6,exclude=''):
+def candidates(exclude=''):
+    try:
+        ranks = ranked_sites()
+    except Exception as e:
+        raise RuntimeError('无法获取或校验 Tranco 排名，保留原配置。请稍后重试。') from e
     manual = ENV('SUI_DOMAINS','').strip()
-    allowed = REVIEWED
+    allowed = set(REVIEWED)
     if manual:
-        allowed = set(x.strip().lower() for x in manual.split(','))
-        check(1 <= len(allowed) <= 12 and allowed <= REVIEWED, '指定候选不在无地区标识名单内，请取消 SUI_DOMAINS。')
-    try:
-        data = json.loads(fetch('https://archlinux.org/mirrors/status/json/', 4000000))
-        check(isinstance(data.get('urls'),list),'目录格式错误。')
-    except Exception as e:
-        raise RuntimeError('无法读取镜像目录，请检查到 archlinux.org 的连接后重试。') from e
-    try:
-        hot = hot_domains()
-    except Exception as e:
-        raise RuntimeError('Tranco 排名获取失败，未使用未经排名检查的域名。请稍后重试。') from e
-    mode = '无地区标识，已排除 Tranco 前 10 万及其子域名'
-    print('   ' + mode)
-    hosts = set()
-    for m in data['urls']:
-        if (not m.get('active') or m.get('protocol') != 'https' or
-            not m.get('ipv6' if ipv6 else 'ipv4') or (m.get('completion_pct') or 0) < 0.97):
-            continue
-        endpoint = url.urlsplit(m['url'])
-        h = endpoint.hostname
-        if h not in allowed or h == exclude or endpoint.scheme != 'https' or endpoint.port not in (None,443):
-            continue
-        if any('.'.join(h.split('.')[i:]) in hot for i in range(h.count('.'))):
-            continue
-        hosts.add(h)
-    check(hosts,'实时目录中没有符合名称和排名要求的可用域名。')
-    return secrets.SystemRandom().sample(sorted(hosts),min(len(hosts),12)), mode
+        allowed = {x.strip().lower() for x in manual.split(',')}
+        check(1<=len(allowed)<=12 and allowed<=REVIEWED,'请取消旧版 SUI_DOMAINS 或改用已审核的内容站。')
+    rng = secrets.SystemRandom()
+    groups = []
+    for sites in CATEGORIES.values():
+        group = [h for h in sites if h in ranks and h in allowed and h!=exclude]
+        rng.shuffle(group)
+        groups.append(group)
+    hosts = []
+    while len(hosts)<12 and any(groups):
+        for group in groups:
+            if group and len(hosts)<12:
+                hosts.append(group.pop())
+    check(hosts,'当前排名中没有符合要求的内容站。')
+    return hosts,ranks
 
-def fastest(hosts, sample):
+# 只读 HTML 正文，不执行网页脚本，不请求页面内的图片或其他资源。
+class Homepage(html.parser.HTMLParser):
+    ignored = {'script','style','template','noscript','svg','iframe','canvas','head'}
+    def __init__(self):
+        super().__init__()
+        self.skip = []
+        self.title = []
+        self.body = []
+        self.in_title = self.in_body = self.redirect = False
+        self.links = self.features = 0
+
+    def handle_starttag(self,tag,attrs):
+        if tag=='meta' and (dict(attrs).get('http-equiv') or '').lower()=='refresh':
+            self.redirect = True
+        if tag=='title' and not self.in_body:
+            self.in_title = True
+        if tag in self.ignored:
+            self.skip.append(tag)
+        if tag=='body':
+            self.in_body = True
+        if self.in_body and not self.skip:
+            if tag=='a' and dict(attrs).get('href'):
+                self.links += 1
+            if tag in ('img','picture','h1','h2','article','video','main','button'):
+                self.features += 1
+
+    def handle_endtag(self,tag):
+        if tag=='title':
+            self.in_title = False
+        if tag=='body':
+            self.in_body = False
+        if self.skip and tag==self.skip[-1]:
+            self.skip.pop()
+
+    def handle_data(self,data):
+        if self.in_title:
+            self.title.append(data)
+        elif self.in_body and not self.skip:
+            self.body.append(data)
+
+TOPICS = {
+    '游戏': r'\b(games?|gaming|gameplay|players?|multiplayer|screenshots?|steam|playstation|xbox|nintendo|adventure|platformer|strategy|boardgames?)\b|游戏|遊戲|ゲーム',
+    '购物': r'\b(cart|basket|checkout|buy|shop|products?|collections?|shipping|add to bag|best sellers?|sale|orders?)\b|购物|購物|商品',
+    '汽车介绍': r'\b(cars?|automotive|automobiles?|supercars?|hypercars?|megacars?|vehicles?|roadsters?|motorsport|engines?|horsepower|coupe|sedan|suv|racing|automobili|chassis)\b|汽车|汽車|跑车|跑車',
+}
+BAD_TITLE = (r'index of|directory listing|parent directory|apache2? (?:test|default)|welcome to nginx|'
+             r'just a moment|attention required|access denied|forbidden|captcha|are you (?:a )?(?:human|robot)|'
+             r'robot check|verif(?:y|ication)|checking your browser|security check|enable javascript|'
+             r'not found|error|bad gateway|request blocked|unavailable|coming soon|domain for sale|'
+             r'parking page|parked domain|sign in|log in|login|验证码|人机验证|拒绝访问|域名出售|目录索引|'
+             r'\b(?:401|403|404|429|500|502|503)\b')
+
+def page_title(html,category):
+    parsed = Homepage()
+    parsed.feed(html)
+    title = ' '.join(''.join(parsed.title).split())
+    title = ''.join(c for c in title if not unicodedata.category(c).startswith('C'))
+    text = ' '.join(' '.join(parsed.body).split())
+    if (parsed.redirect or not 2<=len(title)<=240 or len(text)<180 or
+            parsed.links<2 or parsed.features<1 or re.search(BAD_TITLE,title,re.I)):
+        return None
+    if re.search(r'parent directory|verify (?:that )?you are human|enable javascript and cookies|'
+                 r'checking (?:your )?browser|domain (?:name )?(?:is )?for sale|buy this domain|'
+                 r'unusual traffic|please complete the security check|人机验证|域名出售',text[:1800],re.I):
+        return None
+    if not re.search(TOPICS[category],text,re.I):
+        return None
+    return title[:88]
+
+def read_homepage(host,addr,ctx):
+    # 复用通过检查的公网 IP，保留域名证书校验，不跨域或跟随重定向。
+    with socket.create_connection((addr,443),timeout=4) as sock:
+        with ctx.wrap_socket(sock,server_hostname=host) as tls:
+            tls.sendall(('GET / HTTP/1.1\r\nHost: '+host+'\r\nAccept: text/html\r\n'
+                         'Accept-Encoding: identity\r\nUser-Agent: sui-auto/1.0 (homepage check)\r\n'
+                         'Connection: close\r\n\r\n').encode('ascii'))
+            with http.client.HTTPResponse(tls) as response:
+                response.begin()
+                if (response.status!=200 or response.headers.get_content_type()!='text/html' or
+                        response.getheader('Content-Encoding','identity').lower()!='identity' or
+                        response.getheader('Refresh') is not None):
+                    return None
+                data = bytearray()
+                deadline = time.monotonic()+5
+                while len(data)<512*1024:
+                    remaining = deadline-time.monotonic()
+                    if remaining<=0:
+                        break
+                    tls.settimeout(remaining)
+                    chunk = response.read1(min(32768,512*1024-len(data)))
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                return page_title(data.decode('utf-8','replace'),REVIEWED[host][0])
+
+def fastest(hosts,sample,homepage):
     with futures.ThreadPoolExecutor(max_workers=4) as pool:
-        good = sorted(filter(None, pool.map(sample, hosts)))
-        finalists = good[:3]
+        good = sorted(filter(None,pool.map(sample,hosts)))
         scores = []
-        for (ms,h),again in zip(finalists,pool.map(sample,[h for _,h in finalists])):
+        # 按延迟分批验证正文，凑齐三个有效网站后停止读取其他首页。
+        valid = []
+        offset = 0
+        while len(valid)<3 and offset<len(good):
+            batch = good[offset:offset+3-len(valid)]
+            offset += len(batch)
+            for (ms,h,addr),title in zip(batch,pool.map(lambda t: homepage(t[1],t[2]),batch)):
+                if title:
+                    valid.append((ms,h,title))
+        for (ms,h,title),again in zip(valid,pool.map(sample,[v[1] for v in valid])):
             if again:
-                scores.append(((ms+again[0])/2,h))
-    check(scores,'没有候选连续通过两次 TLS 1.3 和 HTTP/2 检查。保留现有配置，请稍后重试。')
-    avg,h = min(scores)
-    print('   TLS 1.3 + h2 首轮通过 %d/%d，选用 %s，两次平均握手 %.1f ms' %
-          (len(good),len(hosts),h,avg))
-    return h
+                scores.append(((ms+again[0])/2,h,title))
+    check(scores,'没有网站同时通过首页正文、TLS 1.3 和 HTTP/2 复测。保留现有配置，可重新抽取候选。')
+    avg,h,title = min(scores)
+    print('   TLS 1.3 + h2 首轮通过 %d/%d，两次平均握手 %.1f ms' % (len(good),len(hosts),avg))
+    return h,title
 
-def select_domain(ip, exclude=''):
-    hosts, mode = candidates(':' in ip,exclude)
+def select_domain(ip,exclude=''):
+    hosts,ranks = candidates(exclude)
     ctx = ssl.create_default_context()
     ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_3
     ctx.set_alpn_protocols(['h2'])
+    webctx = ssl.create_default_context()
+    webctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    webctx.set_alpn_protocols(['http/1.1'])
     def sample(h):
         try:
             addrs = socket.getaddrinfo(h,443,type=socket.SOCK_STREAM)
@@ -300,10 +454,19 @@ def select_domain(ip, exclude=''):
             with socket.create_connection((dest,443),timeout=3) as conn:
                 with ctx.wrap_socket(conn,server_hostname=h) as tls:
                     if tls.selected_alpn_protocol() == 'h2':
-                        return round(1000*(time.monotonic()-t),1), h
-        except (OSError, ValueError, StopIteration):
+                        return round(1000*(time.monotonic()-t),1),h,dest
+        except (OSError,ValueError,StopIteration):
             pass
-    return fastest(hosts,sample), mode
+    def homepage(h,addr):
+        try:
+            return read_homepage(h,addr,webctx)
+        except (OSError,ValueError,http.client.HTTPException,AssertionError):
+            return None
+    h,title = fastest(hosts,sample,homepage)
+    category,desc = REVIEWED[h]
+    mode = '%s · %s | %s | Tranco 第 %d 名' % (category,desc,title,ranks[h])
+    print('   https://'+h+'/  '+mode)
+    return h,mode
 
 def free_port(p, ipv6=False):
     try:
@@ -410,6 +573,12 @@ def refresh_domain(panel,s):
         old = dict(tls_data(s,s['domain']),id=row['id'])
         check(row==old or ('pending' in s and row==dict(tls_data(s,s['pending'][0]),id=row['id'])),
               '原 TLS 配置已手动修改，已停止。')
+    # 旧版本在保存镜像站域名时中断，先与面板同步，再按本版规则重选。
+    if 'pending' in s and s['pending'][0] not in REVIEWED:
+        pending = s.pop('pending')
+        if row and row!=old:
+            s['domain'],s['mode'] = pending
+        commit(s)
     # 在写 API 前保存意图，断线后可以通过回读判断更新是否生效。
     if 'pending' not in s:
         s['pending'] = list(select_domain(s['ip'],s['domain']))
@@ -611,7 +780,8 @@ def main():
                '管理账号          '+s['username']+'\n管理密码          '+s['password']+'\n'
                '入站及客户端名称  '+s['tag']+'\n'
                '节点              '+addr+':'+str(s['port'])+' TCP\n'
-               '握手域名          '+s['domain']+'（'+s['mode']+'）\n'
+               '握手网站          https://'+s['domain']+'/\n'
+               '网站内容          '+s['mode']+'\n'
                '客户端导入链接\n'+link+'\n')
     write(RESULT,summary)
     s['completed'] = True
@@ -638,3 +808,4 @@ if __name__=='__main__':
             print('已保留 /root/.sui-auto/ 下的私有记录。请勿公开日志或状态文件。',file=sys.stderr)
         sys.exit(1)
 PY
+}
