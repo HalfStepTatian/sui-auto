@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# S-UI v1.7.1 | Debian / Ubuntu + systemd | bash sui-auto.sh
+# S-UI v1.7.1 | Alpine + OpenRC / Debian / Ubuntu | bash sui-auto.sh
 # 可选：SUI_IP=公网IP SUI_PORT=8443 SUI_DOMAINS=域名1,域名2 bash sui-auto.sh
 set -Eeuo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -8,25 +8,50 @@ unset SUI_DB_FOLDER SUI_DEBUG BASH_ENV
 umask 077
 die() { printf '错误：%s\n' "$*" >&2; exit 1; }
 [[ $EUID == 0 ]] || die '需要 root 权限，请用 sudo bash sui-auto.sh。'
-[[ -f /etc/os-release && -d /run/systemd/system ]] || die '请使用带 systemd 的 Debian 或 Ubuntu VPS。'
-. /etc/os-release
-[[ "$ID" == debian || "$ID" == ubuntu ]] || die '仅适用于 Debian 和 Ubuntu。'
+if [[ -r /etc/os-release ]]; then
+    . /etc/os-release
+elif [[ -r /usr/lib/os-release ]]; then
+    . /usr/lib/os-release
+else
+    die '缺少 os-release，无法识别 Linux 发行版。'
+fi
+case "${ID:-}" in
+    alpine) manager=apk ;;
+    debian|ubuntu) manager=apt-get ;;
+    *) die "未支持的发行版：${ID:-未知}。支持 Alpine、Debian 和 Ubuntu。" ;;
+esac
+command -v "$manager" >/dev/null || die "找不到系统包管理器 $manager。"
+if [[ "$ID" != alpine && -d /run/systemd/system ]] && command -v systemctl >/dev/null; then
+    export SUI_INIT=systemd
+elif [[ -d /run/openrc ]] && command -v rc-service >/dev/null && command -v rc-update >/dev/null; then
+    export SUI_INIT=openrc
+else
+    die "检测到 $ID，但未找到可用的 OpenRC 或 systemd。请检查 VPS 的启动环境。"
+fi
+printf '检测到 %s | %s | %s\n' "${PRETTY_NAME:-$ID}" "$(uname -m)" "$SUI_INIT"
 case "$(uname -m)" in x86_64|aarch64|arm64) ;; *) die '仅支持 amd64 和 arm64。';; esac
 cd /root
 [[ ! -L /root/.sui-auto ]] || die '状态目录不能是符号链接。'
-install -d -m 700 /root/.sui-auto
-exec 9>/root/.sui-auto/lock
-flock -n 9 || die '另一个安装任务正在运行或缺少 util-linux。'
+mkdir -p /root/.sui-auto
+chmod 700 /root/.sui-auto
 if [[ ! -f .sui-auto/state.json && ! -f .sui-auto/installer.log ]]; then
-    for file in /usr/local/s-ui /usr/bin/s-ui /etc/systemd/system/{s-ui,sing-box}.service; do
+    for file in /usr/local/s-ui /usr/bin/s-ui /etc/systemd/system/{s-ui,sing-box}.service /etc/init.d/s-ui; do
         [[ ! -e "$file" && ! -L "$file" ]] || die "已存在 $file，为保护原配置已停止。"
     done
-    if systemctl cat s-ui.service >/dev/null 2>&1 || systemctl is-active --quiet sing-box; then
-        die '发现已安装的 S-UI 或运行中的 sing-box。'
+    if [[ "$SUI_INIT" == systemd ]]; then
+        if systemctl cat s-ui.service >/dev/null 2>&1 || systemctl is-active --quiet sing-box; then
+            die '发现已安装的 S-UI 或运行中的 sing-box。'
+        fi
+    elif rc-service sing-box status >/dev/null 2>&1; then
+        die '发现正在运行的 sing-box。'
     fi
 fi
 if ! command -v python3 >/dev/null || ! command -v curl >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
-    (umask 022; apt-get update -qq && apt-get install -y -qq python3 curl ca-certificates)
+    if [[ "$manager" == apk ]]; then
+        (umask 022; apk add --no-cache python3 curl ca-certificates)
+    else
+        (umask 022; apt-get update -qq && apt-get install -y -qq python3 curl ca-certificates)
+    fi
 fi
 exec python3 -I -u - <<'PY'
 import concurrent.futures as futures
@@ -44,6 +69,10 @@ VERSION = 'v1.7.1'
 INSTALL_SHA = 'dd006096233be273514f476fcc804b17c158d9133de5192f86a61c80415abcdb'
 FLOW = 'xtls-rprx-vision'
 ENV = os.environ.get
+OPENRC = ENV('SUI_INIT') == 'openrc'
+STATUS = ['rc-service','s-ui','status'] if OPENRC else ['systemctl','is-active','--quiet','s-ui']
+SERVICE_HINT = ('rc-service s-ui status 和 /var/log/s-ui.log' if OPENRC
+                else 'systemctl status s-ui 和 journalctl -u s-ui -n 40')
 stage = '启动'
 
 def step(msg):
@@ -295,7 +324,7 @@ class Panel:
             body = json.load(r)
         if path == 'singbox-config':
             return body
-        check(body.get('success') is True, 'S-UI 接口 '+path+' 返回失败，请在本机查看 journalctl -u s-ui -n 40。')
+        check(body.get('success') is True, 'S-UI 接口 '+path+' 返回失败，请检查 '+SERVICE_HINT+'。')
         return body.get('obj')
 
     def ensure(self,kind,fields,users=''):
@@ -353,13 +382,18 @@ def configure(panel,s,listen):
     q.setdefault('encryption',['none'])
     return url.urlunsplit(u._replace(query=url.urlencode(q,doseq=True),fragment=url.quote(s['tag'],safe='')))
 
-def owns_port(port):
-    pid = subprocess.check_output(['systemctl','show','-p','MainPID','--value','s-ui'],text=True).strip()
-    if not pid.isdecimal() or int(pid)<1:
-        return False
-    proc = Path('/proc')/pid
+def service_processes():
+    if OPENRC:
+        # supervise-daemon 的 PID 可能是监督进程。下方逐一核对实际程序和监听套接字。
+        yield from Path('/proc').glob('[0-9]*')
+    else:
+        pid = subprocess.check_output(['systemctl','show','-p','MainPID','--value','s-ui'],text=True).strip()
+        if pid.isdecimal() and int(pid)>0:
+            yield Path('/proc')/pid
+
+def process_owns_port(proc,port):
     try:
-        if (proc/'exe').resolve() != BINARY:
+        if not (proc/'exe').samefile(BINARY):
             return False
         sockets = set()
         for f in (proc/'fd').iterdir():
@@ -378,10 +412,10 @@ def owns_port(port):
 
 def wait_port(port):
     for _ in range(40):
-        if owns_port(port):
+        if any(process_owns_port(p,port) for p in service_processes()):
             return
         time.sleep(0.5)
-    raise RuntimeError('S-UI 未监听 TCP '+str(port)+'，请检查 systemctl status s-ui。')
+    raise RuntimeError('S-UI 未监听 TCP '+str(port)+'，请检查 '+SERVICE_HINT+'。')
 
 def main():
     check(sys.version_info >= (3,8), '需要 Python 3.8 或更新版本。')
@@ -395,8 +429,8 @@ def main():
     if 'username' not in s:
         credentials(s)
     step('确认服务归属，通过本机 API 登录')
-    check(subprocess.run(['systemctl','is-active','--quiet','s-ui']).returncode==0,
-          '服务未启动，请检查 systemctl status s-ui 和安装记录。')
+    check(subprocess.run(STATUS,stdout=subprocess.DEVNULL).returncode==0,
+          '服务未启动，请检查 '+SERVICE_HINT+'。')
     wait_port(2095)
     panel = Panel()
     panel.api('login',{'user':s['username'],'pass':s['password']})
@@ -429,7 +463,13 @@ def main():
 
 if __name__=='__main__':
     try:
-        main()
+        import fcntl
+        with (BASE/'lock').open('a') as lock:
+            try:
+                fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError('另一个安装任务正在运行。')
+            main()
     except Exception as e:
         msg = str(e) if isinstance(e,RuntimeError) else type(e).__name__
         print('失败（'+stage+'）：'+msg, file=sys.stderr)
