@@ -71,10 +71,10 @@ elif ! command -v python3 >/dev/null || ! command -v curl >/dev/null || [[ ! -s 
 fi
 exec python3 -I -u - <<'PY'
 import concurrent.futures as futures
-import contextlib, hashlib, http.cookiejar, io, ipaddress, json, os, re, secrets
+import contextlib, hashlib, http.cookiejar, ipaddress, json, os, re, secrets
 import socket, ssl, subprocess, sys, time, urllib.parse as url, urllib.request as web
 import http.client, html.parser, unicodedata
-import uuid, zipfile
+import uuid
 from pathlib import Path
 
 BASE = Path('/root/.sui-auto')
@@ -180,7 +180,7 @@ def locate():
     return str(ipaddress.ip_address(ip)), country if re.fullmatch('[A-Z]{2}',country) else ''
 
 def node_location(ip, country):
-    # 只在首次安装时查询节点公网 IP，使用中文地名，不上传面板信息。
+    # 按节点公网 IP 查询所属地区，使用中文地名，不上传面板信息。
     names = {'US':'美国','JP':'日本','HK':'香港','MO':'澳门','TW':'台湾','SG':'新加坡',
              'DE':'德国','GB':'英国','FR':'法国','NL':'荷兰','KR':'韩国','CA':'加拿大',
              'AU':'澳大利亚','IN':'印度','CN':'中国','RU':'俄罗斯','BR':'巴西',
@@ -208,117 +208,56 @@ def node_location(ip, country):
         pass
     return country, names.get(country, country) or 'VLESS-Reality-'+secrets.token_hex(3)
 
-# 只接受无地区后缀和地区前缀的完整网站名称。中文简介用于辨认首页。
-# 实际候选取自在线 Tranco 列表，未入榜、进入前十万或无法验证正文的站点都不用。
-CATEGORIES = {
-    '游戏': {
-        'www.openra.net':'即时战略游戏',
-        'play0ad.com':'古代文明策略游戏',
-        'supertuxkart.net':'卡丁车赛车游戏',
-        'www.hedgewars.org':'回合制策略游戏',
-        'www.teeworlds.com':'多人动作游戏',
-        'playdead.com':'独立游戏工作室',
-        'subsetgames.com':'独立策略游戏',
-        'www.supergiantgames.com':'动作角色扮演游戏',
-        'www.hollowknight.com':'空洞骑士游戏介绍',
-        'www.celestegame.com':'蔚蓝平台跳跃游戏',
-        'www.slimerancher.com':'史莱姆牧场游戏介绍',
-        'www.planetcoaster.com':'过山车主题公园模拟游戏',
-        'www.planetzoogame.com':'动物园经营模拟游戏',
-        'www.thelongdark.com':'生存冒险游戏',
-        'astroneer.space':'太空探索游戏',
-        'www.catan.com':'卡坦岛桌游',
-        'www.daysofwonder.com':'桌游作品与规则',
-        'www.boardgamequest.com':'桌游介绍和评测',
-        'stonemaiergames.com':'策略桌游与扩展包',
-    },
-    '购物': {
-        'nuphy.com':'机械键盘与配件',
-        'mechanicalkeyboards.com':'机械键盘商城',
-        'novelkeys.com':'键帽与键盘配件',
-        'www.gloriousgaming.com':'游戏外设',
-        'www.iam8bit.com':'游戏周边和唱片',
-        'www.tombihn.com':'背包和旅行用品',
-        'missionworkshop.com':'背包和户外服饰',
-        'fieldnotesbrand.com':'笔记本和文具',
-        'www.gouletpens.com':'钢笔和墨水',
-        'goldspot.com':'钢笔和书写用品',
-        'cultpens.com':'文具和绘画用品',
-        'yosekastationery.com':'纸品和文具',
-        'www.lemsshoes.com':'鞋履商城',
-        'www.tentree.com':'休闲服饰',
-        'teeturtle.com':'服饰和玩偶',
-        'www.miniaturemarket.com':'桌游和模型商城',
-        'dukecannon.com':'个人护理用品',
-        'www.tomtoc.com':'电脑包和收纳配件',
-        'www.shopmoment.com':'摄影器材与配件',
-    },
-    '汽车介绍': {
-        'www.carfolio.com':'车型参数与性能资料',
-        'www.ultimatecarpage.com':'经典车型和跑车资料',
-        'silodrome.com':'经典汽车与收藏车故事',
-        'www.speedhunters.com':'汽车文化和改装车',
-        'petrolicious.com':'经典汽车与车主故事',
-        'www.automobile-catalog.com':'汽车规格和车型资料',
-        'gtspirit.com':'跑车新闻与试驾',
-        'www.pagani.com':'帕加尼跑车车型',
-        'www.koenigsegg.com':'科尼赛克跑车与技术',
-        'www.rimac-automobili.com':'电动跑车与技术',
-        'morgan-motor.com':'摩根跑车车型',
-        'caterhamcars.com':'轻量化跑车介绍',
-        'singervehicledesign.com':'经典跑车修复设计',
-        'www.hennesseyperformance.com':'高性能汽车与改装',
-        'www.brabus.com':'高性能改装车',
-        'www.carbodydesign.com':'汽车设计与概念车',
-    },
-}
-REVIEWED = {h:(category,desc) for category,sites in CATEGORIES.items() for h,desc in sites.items()}
+# NetAPI 区域排名 https://netapi.com/ (CC BY 4.0)，按地区截取前 100 并筛选。
+# 仅使用无地区后缀的常见通用域名。主站和同站跳转共享一个地区排名。
+ROOT_RE = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:com|org|net|store|games?|shop|online|app|tech|global|info|xyz|media|news|cloud|digital|world|live|video)')
+REGIONAL = re.compile(r'hongkong|taiwan|china|japan|tokyo|singapore|korea|london|america|australia|canada|europe|germany|france|malaysia|brazil|india|russia|thailand|vietnam|indonesia|newyork|shanghai|beijing|macau|macao|asia|(?:^|-)(?:[a-z]{2}|usa|uk|nyc|hkg|aus|eng|emea|apac)(?:-|$)|^(?:hk|tw|jp|sg|kr|cn|nyc)(?=[a-z0-9])')
+UNSUITABLE = re.compile(r'porn|xxx|xhamster|xvideos|xnxx|hentai|onlyfans|casino|betting|gambl|paypal|bank|crypto|wallet|^xn--')
+def root_of(host):
+    return '.'.join(host.split('.')[-2:])
 
-def ranked_sites():
-    raw = fetch('https://tranco-list.eu/top-1m.csv.zip',24000000,45)
-    ranks = {}
-    by_name = {}
-    for host in REVIEWED:
-        for name in (host,host[4:] if host.startswith('www.') else host):
-            by_name[name.encode('ascii')] = host
-    with zipfile.ZipFile(io.BytesIO(raw)) as z:
-        info = z.getinfo('top-1m.csv')
-        check(info.file_size < 80000000,'排名文件过大。')
-        with z.open(info) as f:
-            number = 0
-            for number,line in enumerate(f,1):
-                n,sep,name = line.strip().partition(b',')
-                if not sep or len(line)>512 or int(n)!=number or number>1000000:
-                    raise ValueError('rank')
-                h = by_name.get(name.lower())
-                if h:
-                    ranks.setdefault(h,number)
-            check(number==1000000,'Tranco 排名文件不完整。')
-    return {h:n for h,n in ranks.items() if n>100000}
+def site_ok(host):
+    base = root_of(host)
+    label = base.split('.')[0]
+    return (ROOT_RE.fullmatch(base) and not REGIONAL.search(label) and
+            not UNSUITABLE.search(label) and host in (base,'www.'+base,'store.'+base,'shop.'+base,
+                                                     'play.'+base,'games.'+base,'download.'+base))
 
-def candidates(exclude=''):
+def ranked_sites(country):
+    check(re.fullmatch('[A-Z]{2}',country or ''),'无法识别 VPS 所属地区，未使用全球榜代替。')
+    address = 'https://netapi.com/top-websites/'+country.lower()+'/download/'
+    print('   地区综合前 100 名 · '+country+' · NetAPI https://netapi.com/ (CC BY 4.0)')
     try:
-        ranks = ranked_sites()
+        lines = fetch(address,262144,18).decode('utf-8-sig').splitlines()
+        if lines[0]!='NetAPI_Rank_'+country+',Domain' or len(lines)<101:
+            raise ValueError()
+        ranks = {}
+        for i,line in enumerate(lines[1:101],1):
+            n,h = line.lower().split(',')
+            if n!=str(i) or h in ranks or not re.fullmatch(r'[a-z0-9.-]{3,253}',h):
+                raise ValueError()
+            ranks[h] = i
     except Exception as e:
-        raise RuntimeError('无法获取或校验 Tranco 排名，保留原配置。请稍后重试。') from e
-    manual = ENV('SUI_DOMAINS','').strip()
-    allowed = set(REVIEWED)
-    if manual:
-        allowed = {x.strip().lower() for x in manual.split(',')}
-        check(1<=len(allowed)<=12 and allowed<=REVIEWED,'请取消旧版 SUI_DOMAINS 或改用已审核的内容站。')
+        raise RuntimeError(country+' 地区榜下载或校验失败，不使用其他地区或固定名单。') from e
+    return ranks
+
+# 名称只影响取样次序，实际类别由首页正文和链接决定。
+GAME_HINT = re.compile(r'game|gaming|steam|playstation|xbox|nintendo|blizzard|roblox|minecraft|epic|gog$|itch$|ubisoft|battle|fortnite|netease|hoyoverse|garena|^ea$')
+OTHER_HINT = re.compile(r'shop|store|mall|market|auto|motor|cars?|amazon|ebay|etsy|alibaba|taobao|walmart|samsung|apple|huawei|bestbuy|target|rakuten|shopee')
+def candidates(country,exclude=''):
+    ranks = ranked_sites(country)
+    hosts = [h for h in ranks if h==root_of(h) and site_ok(h) and h!=root_of(exclude)]
+    check(hosts,'地区前 100 名中没有符合域名规则的网站。')
     rng = secrets.SystemRandom()
-    groups = []
-    for sites in CATEGORIES.values():
-        group = [h for h in sites if h in ranks and h in allowed and h!=exclude]
-        rng.shuffle(group)
-        groups.append(group)
-    hosts = []
-    while len(hosts)<12 and any(groups):
-        for group in groups:
-            if group and len(hosts)<12:
-                hosts.append(group.pop())
-    check(hosts,'当前排名中没有符合要求的内容站。')
-    return hosts,ranks
+    rng.shuffle(hosts)
+    game = [h for h in hosts if GAME_HINT.search(h.split('.')[0])]
+    rest = [h for h in hosts if h not in game]
+    other = [h for h in rest if OTHER_HINT.search(h.split('.')[0])]
+    # 保留随机抽样名额，让任何合规的新站都有机会被选中。
+    chosen = game[:12]
+    chosen += other[:min(5,max(0,10-len(chosen)))]
+    chosen += [h for h in rest if h not in chosen][:12-len(chosen)]
+    return chosen,ranks
 
 # 只读 HTML 正文，不执行网页脚本，不请求页面内的图片或其他资源。
 class Homepage(html.parser.HTMLParser):
@@ -330,6 +269,8 @@ class Homepage(html.parser.HTMLParser):
         self.body = []
         self.in_title = self.in_body = self.redirect = False
         self.links = self.features = 0
+        self.actions = []
+        self.action = None
 
     def handle_starttag(self,tag,attrs):
         if tag=='meta' and (dict(attrs).get('http-equiv') or '').lower()=='refresh':
@@ -343,12 +284,20 @@ class Homepage(html.parser.HTMLParser):
         if self.in_body and not self.skip:
             if tag=='a' and dict(attrs).get('href'):
                 self.links += 1
+            if tag in ('a','button'):
+                self.action = []
+                attrs = dict(attrs)
+                if tag=='button' or attrs.get('href'):
+                    self.actions.append(self.action)
+                    self.action.extend([attrs.get('aria-label') or '',attrs.get('title') or ''])
             if tag in ('img','picture','h1','h2','article','video','main','button'):
                 self.features += 1
 
     def handle_endtag(self,tag):
         if tag=='title':
             self.in_title = False
+        if tag in ('a','button'):
+            self.action = None
         if tag=='body':
             self.in_body = False
         if self.skip and tag==self.skip[-1]:
@@ -359,12 +308,14 @@ class Homepage(html.parser.HTMLParser):
             self.title.append(data)
         elif self.in_body and not self.skip:
             self.body.append(data)
+            if self.action is not None:
+                self.action.append(data)
 
-TOPICS = {
-    '游戏': r'\b(games?|gaming|gameplay|players?|multiplayer|screenshots?|steam|playstation|xbox|nintendo|adventure|platformer|strategy|boardgames?)\b|游戏|遊戲|ゲーム',
-    '购物': r'\b(cart|basket|checkout|buy|shop|products?|collections?|shipping|add to bag|best sellers?|sale|orders?)\b|购物|購物|商品',
-    '汽车介绍': r'\b(cars?|automotive|automobiles?|supercars?|hypercars?|megacars?|vehicles?|roadsters?|motorsport|engines?|horsepower|coupe|sedan|suv|racing|automobili|chassis)\b|汽车|汽車|跑车|跑車',
-}
+GAME = r'\b(?:video games?|games?|gaming|gameplay|multiplayer|playstation|xbox|nintendo|gamers?|jeux|spiele|juegos|jogos|videogiochi|игры)\b|游戏|遊戲|ゲーム|게임'
+DOWNLOAD = r'\b(?:download|install|preload|télécharger|descargar|herunterladen|baixar|скачать)\b|下载|下載|安装|安裝|ダウンロード|インストール|다운로드|설치'
+SHOP = r'\b(?:shopping cart|add to (?:cart|bag|basket)|checkout|buy now|shop now|best sellers|free shipping|shopping bag)\b|购物车|購物車|立即购买|立即購買|カート|장바구니'
+CAR = r'\b(?:cars?|automotive|automobiles?|supercars?|hypercars?|megacars?|vehicles?|roadsters?|horsepower|sedan|suv|automobili)\b|汽车|汽車|跑车|跑車|自動車'
+ORDER = ('游戏下载','游戏','购物','汽车介绍','其他内容站')
 BAD_TITLE = (r'index of|directory listing|parent directory|apache2? (?:test|default)|welcome to nginx|'
              r'just a moment|attention required|access denied|forbidden|captcha|are you (?:a )?(?:human|robot)|'
              r'robot check|verif(?:y|ication)|checking your browser|security check|enable javascript|'
@@ -372,7 +323,7 @@ BAD_TITLE = (r'index of|directory listing|parent directory|apache2? (?:test|defa
              r'parking page|parked domain|sign in|log in|login|验证码|人机验证|拒绝访问|域名出售|目录索引|'
              r'\b(?:401|403|404|429|500|502|503)\b')
 
-def page_title(html,category):
+def classify(html):
     parsed = Homepage()
     parsed.feed(html)
     title = ' '.join(''.join(parsed.title).split())
@@ -385,23 +336,47 @@ def page_title(html,category):
                  r'checking (?:your )?browser|domain (?:name )?(?:is )?for sale|buy this domain|'
                  r'unusual traffic|please complete the security check|人机验证|域名出售',text[:1800],re.I):
         return None
-    if not re.search(TOPICS[category],text,re.I):
+    if re.search(r'\b(?:casino|porn|xxx|betting|adult videos|gambling|sportsbook)\b|博彩|色情|赌场|賭場',title+' '+text[:1600],re.I):
         return None
-    return title[:88]
+    # 只有游戏主题和可见安装/下载操作同时存在才列为首选。
+    strong = re.search(GAME,title,re.I) or len(re.findall(GAME,text,re.I))>=2
+    if strong and any(re.search(DOWNLOAD,' '.join(a),re.I) and
+                      not re.search(r'wallpaper|press kit|pdf|browser|extension|manual|catalog|壁纸|手册', ' '.join(a),re.I)
+                      for a in parsed.actions):
+        category = ORDER[0]
+    elif re.search(SHOP,text,re.I):
+        category = '购物'
+    elif strong:
+        category = '游戏'
+    elif re.search(CAR,title+' '+text,re.I):
+        category = '汽车介绍'
+    else:
+        category = '其他内容站'
+    return category,title[:88]
 
-def read_homepage(host,addr,ctx):
-    # 复用通过检查的公网 IP，保留域名证书校验，不跨域或跟随重定向。
+def redirect_target(base,host,path,location):
+    u = url.urlsplit(url.urljoin('https://'+host+path,location))
+    if (u.scheme!='https' or not u.hostname or u.username is not None or u.port not in (None,443)
+            or root_of(u.hostname)!=base or not site_ok(u.hostname) or u.query or u.fragment
+            or not re.fullmatch(r'/[A-Za-z0-9_./%-]{0,180}',u.path or '/')):
+        return None
+    return u.hostname,u.path or '/'
+
+def read_homepage(host,addr,ctx,path):
+    # 连接已检查的公网 IP，保留证书校验，交给调用方核对同站跳转。
     with socket.create_connection((addr,443),timeout=4) as sock:
         with ctx.wrap_socket(sock,server_hostname=host) as tls:
-            tls.sendall(('GET / HTTP/1.1\r\nHost: '+host+'\r\nAccept: text/html\r\n'
+            tls.sendall(('GET '+path+' HTTP/1.1\r\nHost: '+host+'\r\nAccept: text/html\r\n'
                          'Accept-Encoding: identity\r\nUser-Agent: sui-auto/1.0 (homepage check)\r\n'
                          'Connection: close\r\n\r\n').encode('ascii'))
             with http.client.HTTPResponse(tls) as response:
                 response.begin()
+                if response.status in (301,302,303,307,308):
+                    return None,response.getheader('Location')
                 if (response.status!=200 or response.headers.get_content_type()!='text/html' or
                         response.getheader('Content-Encoding','identity').lower()!='identity' or
                         response.getheader('Refresh') is not None):
-                    return None
+                    return None,None
                 data = bytearray()
                 deadline = time.monotonic()+5
                 while len(data)<512*1024:
@@ -413,43 +388,59 @@ def read_homepage(host,addr,ctx):
                     if not chunk:
                         break
                     data.extend(chunk)
-                return page_title(data.decode('utf-8','replace'),REVIEWED[host][0])
+                return classify(data.decode('utf-8','replace')),None
 
-def fastest(hosts,sample,homepage):
+def fastest(hosts,visit,sample):
     with futures.ThreadPoolExecutor(max_workers=4) as pool:
-        good = sorted(filter(None,pool.map(sample,hosts)))
-        scores = []
-        # 按延迟分批验证正文，凑齐三个有效网站后停止读取其他首页。
         valid = []
-        offset = 0
-        while len(valid)<3 and offset<len(good):
-            batch = good[offset:offset+3-len(valid)]
-            offset += len(batch)
-            for (ms,h,addr),title in zip(batch,pool.map(lambda t: homepage(t[1],t[2]),batch)):
-                if title:
-                    valid.append((ms,h,title))
-        for (ms,h,title),again in zip(valid,pool.map(sample,[v[1] for v in valid])):
-            if again:
-                scores.append(((ms+again[0])/2,h,title))
-    check(scores,'没有网站同时通过首页正文、TLS 1.3 和 HTTP/2 复测。保留现有配置，可重新抽取候选。')
-    avg,h,title = min(scores)
-    print('   TLS 1.3 + h2 首轮通过 %d/%d，两次平均握手 %.1f ms' % (len(good),len(hosts),avg))
-    return h,title
+        # 首轮优先核对游戏候选。游戏下载站通过复测即可提前结束。
+        count = sum(bool(GAME_HINT.search(h.split('.')[0])) for h in hosts)
+        def choose(priority):
+            group = sorted(v for v in valid if v[0]==priority)
+            for i in range(0,len(group),3):
+                checks = group[i:i+3]
+                scores = []
+                for (_,ms,h,title,path),again in zip(checks,pool.map(sample,[v[2] for v in checks])):
+                    if again:
+                        scores.append(((ms+again[0])/2,h,title,path))
+                if scores:
+                    avg,h,title,path = min(scores)
+                    print('   TLS 1.3 + h2，两次平均握手 %.1f ms' % avg)
+                    return h,ORDER[priority],title,path
+        for batch in (hosts[:count],hosts[count:]):
+            valid.extend(filter(None,pool.map(visit,batch)))
+            winner = choose(0)
+            if winner:
+                return winner
+            valid = [v for v in valid if v[0]!=0]
+        for priority in range(1,len(ORDER)):
+            winner = choose(priority)
+            if winner:
+                return winner
+    raise RuntimeError('本次当地前 100 名候选均未通过网页和握手复测，未修改配置。请稍后重试。')
 
-def select_domain(ip,exclude=''):
-    hosts,ranks = candidates(exclude)
+def select_domain(ip,exclude='',country=''):
+    if not country:
+        country,_ = node_location(ip,'')
+        if not country:
+            current,cc = locate()
+            if current==ip:
+                country = cc
+    hosts,ranks = candidates(country,exclude)
     ctx = ssl.create_default_context()
     ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_3
     ctx.set_alpn_protocols(['h2'])
     webctx = ssl.create_default_context()
-    webctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    webctx.minimum_version = ssl.TLSVersion.TLSv1_2
     webctx.set_alpn_protocols(['http/1.1'])
-    def sample(h):
+    def resolve(h):
+        addrs = socket.getaddrinfo(h,443,type=socket.SOCK_STREAM)
+        if not addrs or any(not public(a[4][0]) or a[4][0] == ip for a in addrs):
+            raise ValueError('address')
+        return next(a[4][0] for a in addrs if (':' in a[4][0]) == (':' in ip))
+    def sample(h,dest=None):
         try:
-            addrs = socket.getaddrinfo(h,443,type=socket.SOCK_STREAM)
-            if not addrs or any(not public(a[4][0]) or a[4][0] == ip for a in addrs):
-                return None
-            dest = next(a[4][0] for a in addrs if (':' in a[4][0]) == (':' in ip))
+            dest = dest or resolve(h)
             t = time.monotonic()
             with socket.create_connection((dest,443),timeout=3) as conn:
                 with ctx.wrap_socket(conn,server_hostname=h) as tls:
@@ -457,15 +448,32 @@ def select_domain(ip,exclude=''):
                         return round(1000*(time.monotonic()-t),1),h,dest
         except (OSError,ValueError,StopIteration):
             pass
-    def homepage(h,addr):
+    def visit(base):
+        h,path = base,'/'
+        seen = set()
         try:
-            return read_homepage(h,addr,webctx)
-        except (OSError,ValueError,http.client.HTTPException,AssertionError):
+            for _ in range(3):
+                if (h,path) in seen:
+                    return None
+                seen.add((h,path))
+                addr = resolve(h)
+                page,location = read_homepage(h,addr,webctx,path)
+                if page:
+                    first = sample(h,addr)
+                    if not first:
+                        return None
+                    category,title = page
+                    return ORDER.index(category),first[0],h,title,path
+                target = redirect_target(base,h,path,location) if location else None
+                if not target:
+                    return None
+                h,path = target
+        except (OSError,ValueError,StopIteration,http.client.HTTPException,AssertionError):
             return None
-    h,title = fastest(hosts,sample,homepage)
-    category,desc = REVIEWED[h]
-    mode = '%s · %s | %s | Tranco 第 %d 名' % (category,desc,title,ranks[h])
-    print('   https://'+h+'/  '+mode)
+    h,category,title,path = fastest(hosts,visit,sample)
+    mode = '%s | %s | NetAPI %s 综合第 %d 名（%s） | https://%s%s' % (
+        category,title,country,ranks[root_of(h)],root_of(h),h,path)
+    print('   '+mode)
     return h,mode
 
 def free_port(p, ipv6=False):
@@ -480,15 +488,15 @@ def prepare():
     step('检查端口和出口 IP')
     check(all(free_port(p) for p in (2095,2096)), '默认端口 2095 或 2096 已占用。')
     ip, country = locate()
-    _, tag = node_location(ip, country)
+    country, tag = node_location(ip, country)
     ports = [int(ENV('SUI_PORT'))] if ENV('SUI_PORT') else [443,8443,2053,2083]
     port = next((p for p in ports if 1<=p<=65535 and p not in (2095,2096)
                  and free_port(p, ':' in ip)),None)
     check(port, '无可用节点端口，请指定空闲的 SUI_PORT。')
     print('   服务器 %s  节点名称 %s  TCP %d' % (ip,tag,port))
     step('选择 REALITY 握手域名')
-    domain, mode = select_domain(ip)
-    s = dict(version=VERSION, ip=ip, port=port, domain=domain, mode=mode,
+    domain, mode = select_domain(ip,'',country)
+    s = dict(version=VERSION, ip=ip, port=port, domain=domain, mode=mode, ranking=1,
              tag=tag, tls_name='VLESS-Reality-'+secrets.token_hex(3), name='u'+secrets.token_hex(12),
              uuid=str(uuid.uuid4()), sid=secrets.token_hex(8))
     step('校验官方安装脚本并采用默认设置安装 S-UI '+VERSION)
@@ -573,27 +581,30 @@ def refresh_domain(panel,s):
         old = dict(tls_data(s,s['domain']),id=row['id'])
         check(row==old or ('pending' in s and row==dict(tls_data(s,s['pending'][0]),id=row['id'])),
               '原 TLS 配置已手动修改，已停止。')
-    # 旧版本在保存镜像站域名时中断，先与面板同步，再按本版规则重选。
-    if 'pending' in s and s['pending'][0] not in REVIEWED:
+    # 旧版本更新中断，先核对面板，再按当地排名重选。
+    if 'pending' in s and not s.get('pending_local'):
         pending = s.pop('pending')
         if row and row!=old:
             s['domain'],s['mode'] = pending
         commit(s)
     # 在写 API 前保存意图，断线后可以通过回读判断更新是否生效。
     if 'pending' not in s:
-        s['pending'] = list(select_domain(s['ip'],s['domain']))
+        s['pending'] = list(select_domain(s['ip'],s['domain'] if ACTION=='refresh' else ''))
+        s['pending_local'] = True
         commit(s)
     new,mode = s['pending']
-    check(new in REVIEWED,'新域名不符合名称规则。')
+    check(site_ok(new),'新域名不符合名称规则。')
     if row:
         updated = dict(tls_data(s,new),id=row['id'])
         if row!=updated:
             api('save',dict(object='tls',action='edit',data=json.dumps(updated)))
             check(current()==updated,'新域名回读失败，重新运行可核对实际配置。')
-    s.update(domain=new,mode=mode)
+    changed = new!=s['domain']
+    s.update(domain=new,mode=mode,ranking=1)
+    s.pop('pending_local',None)
     del s['pending']
     commit(s)
-    print('   已更换握手域名，请重新导入最新链接。')
+    print('   已更换握手域名，请重新导入最新链接。' if changed else '   复测后继续使用原握手域名。')
 
 def configure(panel,s,listen):
     api = panel.api
@@ -749,7 +760,7 @@ def main():
     if STATE.exists():
         s = json.loads(STATE.read_text())
         check(s['version']==VERSION and BINARY.is_file(), '上次安装未完成，请检查 /root/.sui-auto/ 和服务状态。')
-        print('检测到本脚本的安装记录。保留现有配置，仅核对或续装未完成的节点。')
+        print('检测到本脚本的安装记录。保留账号和节点密钥，重新核对当地网站。')
     else:
         check(not LOG.exists(), '存在未处理的安装日志，已停止。')
         s = prepare()
@@ -764,7 +775,7 @@ def main():
     try:
         step('保存已验证的面板登录信息')
         save_admin_md(s)
-        if ACTION=='refresh' or 'pending' in s or s['domain'] not in REVIEWED:
+        if ACTION=='refresh' or 'pending' in s or s.get('completed') or not s.get('ranking'):
             step('重新筛选握手域名并更新原节点')
             refresh_domain(panel,s)
         link = configure(panel,s,'::' if ':' in s['ip'] else '0.0.0.0')
