@@ -1,0 +1,53 @@
+# sui-auto
+
+在 Linux VPS 上自动安装 [S-UI](https://github.com/alireza0/s-ui)，通过本机 API 创建一个 **VLESS + REALITY + Vision** 节点。入站和客户端显示名按公网 IP 归属地生成，管理员账号和密码由官方安装程序随机生成。
+
+## 一键安装
+
+用 `root` 登录 VPS，确认已安装 `curl` 和 `bash`。以下命令会下载并执行 `main` 分支上的最新[脚本](./sui-auto.sh)。当前脚本安装的 S-UI 版本为 `v1.7.1`。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-auto/main/sui-auto.sh | bash
+```
+
+- 支持 Alpine Linux（OpenRC）、Debian 和 Ubuntu（systemd），架构为 x86_64 或 ARM64，需 Python 3.8 或更高版本。缺少 Python 时脚本会尝试安装。
+- 首次安装需确保 TCP 端口 `2095` 和 `2096` 空闲。节点依次尝试 `443`、`8443`、`2053`、`2083`，使用第一个可用端口。
+- 重复运行会保留本脚本创建的账号和节点密钥，重新筛选握手域名，可能沿用原域名。**域名变化后，请重新导入新的 `vless://` 链接。**
+
+## 查看登录信息和节点链接
+
+| 查看内容 | 在 VPS 上执行 |
+| --- | --- |
+| 公网面板地址、管理账号和密码 | `cat /root/sui-admin.md` |
+| 完整结果、节点端口和导入链接 | `cat /root/.sui-auto/result.txt` |
+
+面板地址格式为 `http://<VPS公网IP>:2095/app/`。如果登录文件与已有文档重名，请查看脚本输出的实际路径，备用文件为 `/root/sui-admin-auto.md`。手动改密后请自行更新记录。
+
+> [!WARNING]
+> 默认面板使用明文 HTTP。建议通过 SSH 隧道或配置好 HTTPS 后登录，限制管理端口 `2095` 和订阅端口 `2096` 的访问来源。脚本不会修改防火墙，请在云安全组及主机防火墙中放行实际节点的 TCP 端口。登录文件和节点链接含敏感信息，请勿公开。
+
+## 重新选择域名
+
+下面的命令会排除当前主域名，保留账号、密钥和节点端口。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-auto/main/sui-auto.sh | bash -s refresh
+```
+
+1. 根据 VPS 公网 IP 确定国家或地区，从 [NetAPI](https://netapi.com/) 的地区综合榜单中取前 100 名，过滤明显的地区标识和不合适的域名。排名数据采用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 许可。
+2. 优先检查名称与游戏相关的网站，每批最多 4 个。脚本读取首页标题、正文和可见的下载或安装入口，不下载游戏文件。
+3. 找到通过 TLS 1.3 和 HTTP/2 复测的游戏下载站后提前结束，在该批通过复测的下载站中按平均握手延迟选择。
+4. 若全部合规候选中都没找到合格的下载站，再依次考虑游戏、购物、汽车介绍和其他内容站。榜单获取失败或没有合格网站时，保留原节点配置。
+
+首页需要 JavaScript 才能显示内容、出现验证页或连接超时，都可能导致网站被跳过。握手延迟仅反映 VPS 到目标站点的连接情况。
+
+## 卸载并备份
+
+> [!CAUTION]
+> 该操作会停止并移除本脚本安装的整个 S-UI 面板，面板上的其他节点也会停止服务。请先确认没有其他用户依赖它。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-auto/main/sui-auto.sh | bash -s uninstall
+```
+
+脚本核对安装记录和数据库后，将数据库、配置及登录记录等移至 `/root/sui-backup-*/`。具体目录见卸载输出，请妥善保管备份。
