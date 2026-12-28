@@ -230,7 +230,7 @@ def node_location(ip, country):
         pass
     return country, names.get(country, country) or 'VLESS-Reality-'+secrets.token_hex(3)
 
-# NetAPI 区域排名 https://netapi.com/ (CC BY 4.0)，按地区截取前 100 并筛选。
+# NetAPI 区域排名 https://netapi.com/ (CC BY 4.0)，按地区截取前 50 并筛选。
 # 仅使用无地区后缀的常见通用域名。主站和同站跳转共享一个地区排名。
 ROOT_RE = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:com|org|net|store|games?|shop|online|app|tech|global|info|xyz|media|news|cloud|digital|world|live|video)')
 REGIONAL = re.compile(r'hongkong|taiwan|china|japan|tokyo|singapore|korea|london|america|australia|canada|europe|germany|france|malaysia|brazil|india|russia|thailand|vietnam|indonesia|newyork|shanghai|beijing|macau|macao|asia|(?:^|-)(?:[a-z]{2}|usa|uk|nyc|hkg|aus|eng|emea|apac)(?:-|$)|^(?:hk|tw|jp|sg|kr|cn|nyc)(?=[a-z0-9])')
@@ -248,13 +248,13 @@ def site_ok(host):
 def ranked_sites(country):
     check(re.fullmatch('[A-Z]{2}',country or ''),'无法识别 VPS 所属地区，未使用全球榜代替。')
     address = 'https://netapi.com/top-websites/'+country.lower()+'/download/'
-    print('   地区综合前 100 名 · '+country+' · NetAPI https://netapi.com/ (CC BY 4.0)')
+    print('   地区综合前 50 名 · '+country+' · NetAPI https://netapi.com/ (CC BY 4.0)')
     try:
         lines = fetch(address,262144,18).decode('utf-8-sig').splitlines()
-        if lines[0]!='NetAPI_Rank_'+country+',Domain' or len(lines)<101:
+        if lines[0]!='NetAPI_Rank_'+country+',Domain' or len(lines)<51:
             raise ValueError()
         ranks = {}
-        for i,line in enumerate(lines[1:101],1):
+        for i,line in enumerate(lines[1:51],1):
             n,h = line.lower().split(',')
             if n!=str(i) or h in ranks or not re.fullmatch(r'[a-z0-9.-]{3,253}',h):
                 raise ValueError()
@@ -269,7 +269,7 @@ OTHER_HINT = re.compile(r'shop|store|mall|market|auto|motor|cars?|amazon|ebay|et
 def candidates(country,exclude=''):
     ranks = ranked_sites(country)
     hosts = [h for h in ranks if h==root_of(h) and site_ok(h) and h!=root_of(exclude)]
-    check(hosts,'地区前 100 名中没有符合域名规则的网站。')
+    check(hosts,'地区前 50 名中没有符合域名规则的网站。')
     def priority(h):
         label = h.split('.')[0]
         return 0 if GAME_HINT.search(label) else 1 if OTHER_HINT.search(label) else 2
@@ -434,7 +434,7 @@ def fastest(hosts,visit,sample):
             winner = choose(priority)
             if winner:
                 return winner
-    raise RuntimeError('本次当地前 100 名候选均未通过网页和握手复测，未修改配置。请稍后重试。')
+    raise RuntimeError('本次当地前 50 名候选均未通过网页和握手复测，未修改配置。请稍后重试。')
 
 def select_domain(ip,exclude='',country=''):
     if not country:
