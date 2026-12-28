@@ -74,7 +74,7 @@ import concurrent.futures as futures
 import contextlib, hashlib, http.cookiejar, ipaddress, json, os, re, secrets
 import socket, ssl, subprocess, sys, time, urllib.parse as url, urllib.request as web
 import http.client, html.parser, unicodedata
-import uuid
+import uuid, functools
 from pathlib import Path
 
 BASE = Path('/root/.sui-auto')
@@ -230,11 +230,11 @@ def node_location(ip, country):
         pass
     return country, names.get(country, country) or 'VLESS-Reality-'+secrets.token_hex(3)
 
-# NetAPI 区域排名 https://netapi.com/ (CC BY 4.0)，按地区截取前 50 并筛选。
+# NetAPI 区域排名 https://netapi.com/ (CC BY 4.0)，按地区截取前 20 并筛选。
 # 仅使用无地区后缀的常见通用域名。主站和同站跳转共享一个地区排名。
 ROOT_RE = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:com|org|net|store|games?|shop|online|app|tech|global|info|xyz|media|news|cloud|digital|world|live|video)')
 REGIONAL = re.compile(r'hongkong|taiwan|china|japan|tokyo|singapore|korea|london|america|australia|canada|europe|germany|france|malaysia|brazil|india|russia|thailand|vietnam|indonesia|newyork|shanghai|beijing|macau|macao|asia|(?:^|-)(?:[a-z]{2}|usa|uk|nyc|hkg|aus|eng|emea|apac)(?:-|$)|^(?:hk|tw|jp|sg|kr|cn|nyc)(?=[a-z0-9])')
-UNSUITABLE = re.compile(r'samsung|porn|xxx|xhamster|xvideos|xnxx|hentai|onlyfans|casino|betting|gambl|paypal|bank|crypto|wallet|^xn--')
+UNSUITABLE = re.compile(r'apple|icloud|itunes|macintosh|^me$|^mac$|iphone|ipad|intel|samsung|porn|xxx|xhamster|xvideos|xnxx|hentai|onlyfans|casino|betting|gambl|paypal|bank|crypto|wallet|^xn--')
 def root_of(host):
     return '.'.join(host.split('.')[-2:])
 
@@ -248,13 +248,13 @@ def site_ok(host):
 def ranked_sites(country):
     check(re.fullmatch('[A-Z]{2}',country or ''),'无法识别 VPS 所属地区，未使用全球榜代替。')
     address = 'https://netapi.com/top-websites/'+country.lower()+'/download/'
-    print('   地区综合前 50 名 · '+country+' · NetAPI https://netapi.com/ (CC BY 4.0)')
+    print('   地区综合前 20 名 · '+country+' · NetAPI https://netapi.com/ (CC BY 4.0)')
     try:
         lines = fetch(address,262144,18).decode('utf-8-sig').splitlines()
-        if lines[0]!='NetAPI_Rank_'+country+',Domain' or len(lines)<51:
+        if lines[0]!='NetAPI_Rank_'+country+',Domain' or len(lines)<21:
             raise ValueError()
         ranks = {}
-        for i,line in enumerate(lines[1:51],1):
+        for i,line in enumerate(lines[1:21],1):
             n,h = line.lower().split(',')
             if n!=str(i) or h in ranks or not re.fullmatch(r'[a-z0-9.-]{3,253}',h):
                 raise ValueError()
@@ -265,11 +265,33 @@ def ranked_sites(country):
 
 # 名称只影响检查次序，实际类别由首页正文和链接决定。
 GAME_HINT = re.compile(r'game|gaming|steam|playstation|xbox|nintendo|blizzard|roblox|minecraft|epic|gog$|itch$|ubisoft|battle|fortnite|netease|hoyoverse|garena|^ea$')
-OTHER_HINT = re.compile(r'shop|store|mall|market|auto|motor|cars?|amazon|ebay|etsy|alibaba|taobao|walmart|apple|huawei|bestbuy|target|rakuten|shopee')
+OTHER_HINT = re.compile(r'shop|store|mall|market|auto|motor|cars?|amazon|ebay|etsy|alibaba|taobao|walmart|huawei|bestbuy|target|rakuten|shopee')
+# 每次运行下载一次。清单只作为数据处理，下载失败时不放宽筛选。
+@functools.lru_cache(maxsize=1)
+def blocked_domains():
+    address = 'https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/gfw.txt'
+    try:
+        data = fetch(address,2097152,18).decode('ascii').lower().splitlines()
+        entries = frozenset(line.strip() for line in data if line.strip())
+        if (len(entries)<2000 or not {'google.com','youtube.com','facebook.com'}<=entries
+                or not all(re.fullmatch(r'[a-z0-9-]+(?:\.[a-z0-9-]+)*',h) and len(h)<=253 for h in entries)):
+            raise ValueError()
+        return entries
+    except Exception as e:
+        raise RuntimeError('无法下载或验证 GFWList 域名清单，已停止选站，请稍后重试。') from e
+
+def listed(host):
+    entries = blocked_domains()
+    labels = host.lower().rstrip('.').split('.')
+    return any('.'.join(labels[i:]) in entries for i in range(len(labels)))
+
 def candidates(country,exclude=''):
     ranks = ranked_sites(country)
-    hosts = [h for h in ranks if h==root_of(h) and site_ok(h) and h!=root_of(exclude)]
-    check(hosts,'地区前 50 名中没有符合域名规则的网站。')
+    blocked_domains()
+    hosts = [h for h in ranks if h==root_of(h) and site_ok(h)
+             and h!=root_of(exclude) and not listed(h)]
+    print('   排除品牌、地区标识和 GFWList 命中项后剩余 %d 个候选。' % len(hosts))
+    check(hosts,'地区前 20 名中没有符合域名规则的网站。')
     def priority(h):
         label = h.split('.')[0]
         return 0 if GAME_HINT.search(label) else 1 if OTHER_HINT.search(label) else 2
@@ -457,7 +479,7 @@ def fastest(hosts,visit,sample):
             winner = choose(priority)
             if winner:
                 return winner
-    raise RuntimeError('本次当地前 50 名候选均未通过网页和握手复测，未修改配置。请稍后重试。')
+    raise RuntimeError('本次当地前 20 名候选均未通过网页和握手复测，未修改配置。请稍后重试。')
 
 def select_domain(ip,exclude='',country=''):
     if not country:
@@ -493,7 +515,7 @@ def select_domain(ip,exclude='',country=''):
         seen = set()
         try:
             for _ in range(3):
-                if (h,path) in seen:
+                if (h,path) in seen or listed(h):
                     return None
                 seen.add((h,path))
                 addr = resolve(h)
@@ -536,7 +558,7 @@ def prepare():
     print('   服务器 %s  节点名称 %s  TCP %d' % (ip,tag,port))
     step('选择 REALITY 握手域名')
     domain, mode = select_domain(ip,'',country)
-    s = dict(version=VERSION, ip=ip, port=port, domain=domain, mode=mode, ranking=2,
+    s = dict(version=VERSION, ip=ip, port=port, domain=domain, mode=mode, ranking=3,
              tag=tag, tls_name='VLESS-Reality-'+secrets.token_hex(3), name='u'+secrets.token_hex(12),
              uuid=str(uuid.uuid4()), sid=secrets.token_hex(8))
     step('校验官方安装脚本并采用默认设置安装 S-UI '+VERSION)
@@ -622,7 +644,7 @@ def refresh_domain(panel,s):
         check(row==old or ('pending' in s and row==dict(tls_data(s,s['pending'][0]),id=row['id'])),
               '原 TLS 配置已手动修改，已停止。')
     # 旧版本更新中断，先核对面板，再按当地排名重选。
-    if 'pending' in s and s.get('pending_local')!=2:
+    if 'pending' in s and (s.get('pending_local')!=3 or listed(s['pending'][0])):
         pending = s.pop('pending')
         if row and row!=old:
             s['domain'],s['mode'] = pending
@@ -630,7 +652,7 @@ def refresh_domain(panel,s):
     # 在写 API 前保存意图，断线后可以通过回读判断更新是否生效。
     if 'pending' not in s:
         s['pending'] = list(select_domain(s['ip'],s['domain'] if ACTION=='refresh' else ''))
-        s['pending_local'] = 2
+        s['pending_local'] = 3
         commit(s)
     new,mode = s['pending']
     check(site_ok(new),'新域名不符合名称规则。')
@@ -640,7 +662,7 @@ def refresh_domain(panel,s):
             api('save',dict(object='tls',action='edit',data=json.dumps(updated)))
             check(current()==updated,'新域名回读失败，重新运行可核对实际配置。')
     changed = new!=s['domain']
-    s.update(domain=new,mode=mode,ranking=2)
+    s.update(domain=new,mode=mode,ranking=3)
     s.pop('pending_local',None)
     del s['pending']
     commit(s)
@@ -815,7 +837,7 @@ def main():
     try:
         step('保存已验证的面板登录信息')
         save_admin_md(s)
-        if ACTION=='refresh' or 'pending' in s or s.get('completed') or s.get('ranking')!=2:
+        if ACTION=='refresh' or 'pending' in s or s.get('completed') or s.get('ranking')!=3:
             step('重新筛选握手域名并更新原节点')
             refresh_domain(panel,s)
         link = configure(panel,s,'::' if ':' in s['ip'] else '0.0.0.0')
