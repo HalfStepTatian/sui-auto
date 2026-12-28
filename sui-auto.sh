@@ -709,7 +709,7 @@ def refresh_domain(panel,s):
     commit(s)
     print('   已更换握手域名，请重新导入最新链接。' if changed else '   复测后继续使用原握手域名。')
 
-def configure(panel,s,listen):
+def configure(panel,s):
     api = panel.api
     panel.verify_only = s.get('completed',False)
     step('生成 REALITY 密钥并创建 TLS 配置')
@@ -729,7 +729,8 @@ def configure(panel,s,listen):
     def detail():
         return api('clients?id='+str(c['id']))['clients'][0]
     check(c['enable'] and detail()['config']['vless']==user, '用户配置已更改。')
-    inbound = dict(type='vless',enable=True,tag=s['tag'],listen=listen,listen_port=port,
+    # 与 S-UI v1.7.1 新建入站表单一致。已有入站只读，沿用面板中的监听地址。
+    inbound = dict(type='vless',enable=True,tag=s['tag'],listen='::',listen_port=port,
                    tls_id=tls['id'],addrs=[dict(server=ip,server_port=port,remark='')],out_json={})
     row = panel.ensure('inbounds',inbound,str(c['id']))
     step('核对面板分享链接与 sing-box 配置')
@@ -737,7 +738,7 @@ def configure(panel,s,listen):
     check(row['id'] in actual['inbounds'] and row['enable'] and row['tls_id']==tls['id'], '入站绑定异常。')
     configs = api('singbox-config').get('inbounds') or []
     item = next((x for x in configs if x['tag']==s['tag']),{})
-    check(item.get('type')=='vless' and item.get('listen_port')==port and item.get('listen')==listen
+    check(item.get('type')=='vless' and item.get('listen_port')==port and item.get('listen')==row.get('listen')
           and item.get('tls')==server and user in (item.get('users') or []), '内核配置与预期不一致。')
     link = next((v['uri'] for v in actual['links'] if v.get('type')=='local' and v.get('remark')==s['tag']),'')
     u = url.urlsplit(link)
@@ -885,7 +886,7 @@ def main():
         if ACTION=='refresh' or 'pending' in s or s.get('completed') or s.get('ranking')!=3:
             step('重新筛选握手域名并更新原节点')
             refresh_domain(panel,s)
-        link = configure(panel,s,'::' if ':' in s['ip'] else '0.0.0.0')
+        link = configure(panel,s)
         wait_port(s['port'])
     finally:
         with contextlib.suppress(Exception):
