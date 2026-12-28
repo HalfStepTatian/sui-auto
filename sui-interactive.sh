@@ -552,15 +552,43 @@ def select_domain(ip,exclude='',country='',manual=''):
     print('   '+mode)
     return h,mode
 
-def free_port(p, ipv6=False):
+def free_port(p, ipv6=False, kind='tcp'):
     try:
-        with socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET) as sock:
+        with socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET,socket.SOCK_DGRAM if kind=='udp' else socket.SOCK_STREAM) as sock:
             sock.bind(('::' if ipv6 else '0.0.0.0',p))
         return True
     except OSError:
         return False
 
-PROFILES = {'1':'VLESS + REALITY + Vision','2':'VLESS + REALITY','3':'Trojan + REALITY','4':'AnyTLS + REALITY'}
+import base64
+PROFILES = {
+    '1':'VLESS + REALITY + Vision','2':'VLESS + REALITY','3':'Trojan + REALITY','4':'AnyTLS + REALITY',
+    '5':'Hysteria2','6':'TUIC v5','7':'Shadowsocks','8':'Hysteria v1',
+    '9':'VMess + TLS','10':'Trojan + TLS','11':'VLESS + TLS','12':'AnyTLS + TLS',
+    '13':'Naive + HTTPS','14':'Snell','15':'ShadowTLS v3',
+    '16':'SOCKS5','17':'HTTP','18':'Mixed (SOCKS5 + HTTP)',
+}
+TYPES = dict(zip(PROFILES,'vless vless trojan anytls hysteria2 tuic shadowsocks hysteria vmess trojan vless anytls naive snell shadowtls socks http mixed'.split()))
+REAL = {'1','2','3','4'}
+CERT = {'5','6','8','9','10','11','12','13'}
+UDP = {'5','6','8'}
+PLAIN = {'16','17','18'}
+METHODS = ['chacha20-ietf-poly1305','aes-256-gcm','2022-blake3-aes-256-gcm']
+
+def nets(profile):
+    return ('udp',) if profile in UDP else (('tcp','udp') if profile=='7' else ('tcp',))
+
+def network(profile):
+    return '/'.join(nets(profile)).upper()
+
+def available(ip,profile,port,old=None):
+    for kind in nets(profile):
+        if old and port==old['port'] and kind in nets(old['profile']):
+            continue
+        if not free_port(port,':' in ip,kind):
+            return False
+    return True
+
 
 def ask(prompt):
     try:
@@ -580,161 +608,350 @@ def valid_hostname(h):
                     for part in h.split('.')))
 
 def protocol_user(s):
-    profile = s['profile']
-    if profile in ('3','4'):
-        proto = 'trojan' if profile=='3' else 'anytls'
-        return proto,dict(name=s['name'],password=s[proto+'_secret'])
-    user = dict(name=s['name'],uuid=s['uuid'])
-    if profile=='1':
-        user['flow'] = FLOW
-    return 'vless',user
+    proto = TYPES[s['profile']]
+    name = s['name']
+    if proto in ('vless','vmess'):
+        user = dict(name=name,uuid=s['uuid'])
+        if s['profile']=='1':
+            user['flow'] = FLOW
+    else:
+        password = s[proto+'_secret']
+        if proto in ('naive','http','socks','mixed'):
+            user = dict(username=name,password=password)
+        elif proto=='hysteria':
+            user = dict(name=name,auth_str=password)
+        elif proto=='snell':
+            user = dict(name=name,userkey=password)
+        elif proto=='tuic':
+            user = dict(name=name,uuid=s['uuid'],password=password)
+        else:
+            user = dict(name=name,password=password)
+    return proto,user
+
+def client_config(s):
+    proto,user = protocol_user(s)
+    return {k:user for k in (('mixed','socks','http') if proto=='mixed' else (proto,))}
 
 def new_secret(s):
-    for key,field in [('3','trojan_secret'),('4','anytls_secret')]:
-        if s['profile']==key and field not in s:
-            s[field] = secrets.token_hex(24)
+    proto = TYPES[s['profile']]
+    if proto not in ('vmess','vless'):
+        if proto=='shadowsocks':
+            for field in ('shadowsocks_secret','ss_master'):
+                s.setdefault(field,base64.b64encode(secrets.token_bytes(32)).decode())
+        else:
+            s.setdefault(proto+'_secret',secrets.token_hex(16 if proto=='snell' else 24))
+    if proto=='snell':
+        s.setdefault('snell_psk',secrets.token_hex(16))
+
+def options(s):
+    p = s['profile']
+    if p=='7':
+        method = s['method']
+        data = dict(method=method)
+        if method.startswith('2022'):
+            data['password'] = s['ss_master']
+        return data
+    if p=='6':
+        return dict(congestion_control=s['congestion'])
+    if p=='8':
+        return dict(up_mbps=s['up'],down_mbps=s['down'])
+    if p=='13':
+        return dict(network='tcp')
+    if p=='14':
+        return dict(version=s['snell_version'],psk=s['snell_psk'])
+    if p=='15':
+        return dict(version=3,handshake=dict(server=s['domain'],server_port=443),strict_mode=True)
+    return {}
 
 def choose_profile(current):
     for key,title in PROFILES.items():
-        print('  '+key+'. '+title+('  ← 当前选择' if key==current else ''))
-    print('  1、2 使用 VLESS，3、4 使用独立的节点密码。请确认客户端支持所选 REALITY 组合。')
+        if key in ('1','5','9','14','16'):
+            print('\n'+{'1':'REALITY','5':'QUIC 与 Shadowsocks','9':'使用 TLS 证书','14':'专用客户端','16':'基础代理（账号密码认证，传输未加密）'}[key])
+        print('  %2s. %-26s %s%s' % (key,title,network(key),'  ← 当前选择' if key==current else ''))
     while True:
         profile = ask('协议编号 ['+current+']：') or current
         if profile in PROFILES:
             return profile
         print('请输入菜单中的编号。')
 
-def choose_port(ip,current=None):
-    default = str(current or 443)
+def choose_port(ip,profile,old=None):
+    default = str(old['port'] if old else 443)
     while True:
-        raw = ask('节点 TCP 端口 ['+default+']：') or default
+        raw = ask('节点 '+network(profile)+' 端口 ['+default+']：') or default
         if re.fullmatch('[0-9]{1,5}',raw):
             port = int(raw)
-            if port==current or (1<=port<=65535 and port not in (2095,2096) and free_port(port,':' in ip)):
+            if 1<=port<=65535 and port not in (2095,2096) and available(ip,profile,port,old):
                 return port
         print('端口不可用。请输入 1–65535 的空闲端口，避开 2095 和 2096。')
 
 def settings(ip):
     print('\nS-UI 交互安装 · 回车使用默认值，q 退出')
-    return choose_profile('1'),choose_port(ip)
+    profile = choose_profile('1')
+    return profile,choose_port(ip,profile)
+
+def number(prompt,default,limit=65535):
+    while True:
+        v = ask(prompt+' ['+str(default)+']：') or str(default)
+        if re.fullmatch('[0-9]{1,7}',v) and 1<=int(v)<=limit:
+            return int(v)
+        print('请输入 1 到 '+str(limit)+' 之间的整数。')
+
+def certificate(s):
+    print('TLS 需要本机证书。1. 已有证书和私钥  2. 由 S-UI 生成自签证书（客户端需支持固定公钥）')
+    kind = number('证书方式',1 if s['profile']=='13' else 2,2)
+    check(kind==1 or s['profile']!='13','Naive 需要受信任的域名证书，请选择已有证书。')
+    if kind==2:
+        default = 'node-'+secrets.token_hex(4)+'.invalid'
+        h = ask('自签证书名称，留空自动生成：').lower() or default
+        check(valid_hostname(h),'证书名称无效。')
+        s.update(domain=h,mode='自签 TLS · 请核对证书公钥指纹',cert={'self':True})
+    else:
+        h = ask('证书对应的完整域名：').lower()
+        check(valid_hostname(h),'域名无效。')
+        cert = ask('完整证书链 PEM 绝对路径：')
+        key = ask('私钥 PEM 绝对路径：')
+        for f in (cert,key):
+            check(Path(f).is_absolute() and Path(f).is_file(),'证书或私钥文件不存在。')
+        try:
+            server=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server.load_cert_chain(cert,key,password=lambda:b'')
+            # 在内存中验证证书链、域名及有效期，不向外发送私钥。
+            a,b = ssl.MemoryBIO(),ssl.MemoryBIO()
+            cli=ssl.create_default_context().wrap_bio(a,b,server_hostname=h)
+            srv=server.wrap_bio(b,a,server_side=True)
+            for _ in range(10):
+                try:
+                    cli.do_handshake()
+                    break
+                except ssl.SSLWantReadError:
+                    with contextlib.suppress(ssl.SSLWantReadError):
+                        srv.do_handshake()
+            else:
+                raise ValueError()
+        except (OSError,ValueError) as e:
+            raise RuntimeError('证书、信任链、域名或私钥验证失败，请检查 PEM 文件。') from e
+        s.update(domain=h,mode='已有 TLS 证书',cert=dict(certificate_path=cert,key_path=key))
+
+def set_options(s,old=None,country='',change=False):
+    p=s['profile']
+    same=old and old['profile']==p
+    if p in REAL or p=='15':
+        if not old or old['profile'] not in REAL|{'15'}:
+            s['domain'],s['mode']=pick_domain(s['ip'],country)
+        elif change:
+            if ACTION=='refresh':
+                s['domain'],s['mode']=pick_domain(s['ip'],exclude=old['domain'])
+            else:
+                while True:
+                    h=ask('握手域名 [回车保留，a 自动，或输入域名]：').lower()
+                    if not h or h==old['domain']:
+                        break
+                    try:
+                        s['domain'],s['mode']=select_domain(s['ip'],old['domain'],manual='' if h=='a' else h)
+                        break
+                    except RuntimeError as e:
+                        print(str(e))
+        if p=='15':
+            print('ShadowTLS v3 仅提供外层握手，需要另配内层协议和匹配的路由。')
+    elif p in CERT:
+        if not old or old['profile'] not in CERT or change or (p=='13' and s['cert'].get('self')):
+            certificate(s)
+    else:
+        s.update(domain='',mode='不需要域名')
+    if not same or change:
+        if p=='7':
+            for i,method in enumerate(METHODS,1):
+                print('  %d. %s' % (i,method))
+            s['method']=METHODS[number('加密方式',METHODS.index(s.get('method',METHODS[0]))+1,3)-1]
+        elif p=='6':
+            modes=['bbr','cubic','new_reno']
+            s['congestion']=modes[number('拥塞控制 1.BBR 2.Cubic 3.New Reno',modes.index(s.get('congestion','bbr'))+1,3)-1]
+        elif p=='8':
+            for k,label in [('up','服务端上行 Mbps'),('down','服务端下行 Mbps')]:
+                s[k]=number(label,s.get(k,100),1000000)
+        elif p=='14':
+            s['snell_version']=[6,5][number('Snell 版本 1.v6 2.v5',1 if s.get('snell_version',6)==6 else 2,2)-1]
+        elif p in PLAIN:
+            print('此协议使用随机账号密码，但连接未加密，仅应通过可信网络访问。')
+            s['scope']='public' if ask('默认只监听本机。输入 PUBLIC 允许公网连接：')=='PUBLIC' else 'local'
 
 def node_settings(s):
-    return {k:s[k] for k in ('profile','port','domain','mode')}
+    fields=('profile','port','domain','mode','tls_name','method','snell_version','congestion','up','down','cert','scope')
+    return {k:s.get(k) for k in fields if k in s}
 
 def describe(s):
-    return '%s  |  TCP %d  |  %s' % (PROFILES[s['profile']],s['port'],s['domain'])
+    p=s['profile']
+    desc=s.get('domain') or s['mode']
+    if p=='7': desc=s['method']
+    if p=='14': desc='v'+str(s['snell_version'])
+    if p=='6': desc+=' · '+s['congestion']
+    if p=='8': desc+=' · %d/%d Mbps'%(s['up'],s['down'])
+    if p in CERT: desc+=' · '+s['mode']
+    if p in PLAIN: desc='仅本机' if s['scope']=='local' else '公网监听'
+    return '%s  |  %s %d  |  %s' % (PROFILES[p],network(p),s['port'],desc)
 
-def choose_changes(s):
+def choose_changes(s,panel=None):
     print('\n当前节点  '+s['tag']+'  '+s['ip'])
     print('当前配置  '+describe(s))
     if ACTION=='refresh':
-        option = '3'
+        check(s['profile'] in REAL|{'15'},'当前协议无需握手选站。请在主菜单选择 3 设置协议参数或证书。')
+        option='3'
     else:
-        print('\n  1. 切换协议     2. 修改端口     3. 更换域名')
-        print('  4. 同时修改     5. 查看当前导入链接')
+        print('\n  1. 切换协议     2. 修改端口     3. 域名、证书或协议参数')
+        print('  4. 同时修改     5. 查看连接信息  7. 独立网络入站')
         if 'previous' in s:
             print('  6. 恢复上次配置  '+describe(s['previous']))
-        print('  0. 退出         修改时回车保留原值，q 取消')
+        print('  0. 退出         q 取消')
         while True:
-            option = ask('选择操作 [0]：') or '0'
-            if option in ('0','1','2','3','4','5') or (option=='6' and 'previous' in s):
+            option=ask('选择操作 [0]：') or '0'
+            if option in ('0','1','2','3','4','5','7') or (option=='6' and 'previous' in s):
                 break
             print('请输入菜单中的编号。')
-    if option=='0':
+    if option=='0': return None
+    if option=='7':
+        auxiliary(panel,s)
         return None
     new = dict(s)
-    if option=='5':
-        return new
-    if option=='6':
-        new.update(s['previous'])
+    if option=='5': return new
+    if option=='6': new.update(s['previous'])
     if option in ('1','4'):
-        new['profile'] = choose_profile(s['profile'])
-    if option in ('2','4'):
-        new['port'] = choose_port(s['ip'],s['port'])
-    if option in ('3','4'):
-        if ACTION=='refresh':
-            new['domain'],new['mode'] = pick_domain(s['ip'],exclude=s['domain'])
-        else:
-            while True:
-                h = ask('握手域名 [回车保留，a 自动筛选，或直接输入域名]：').lower()
-                if not h or h==s['domain']:
-                    break
-                try:
-                    new['domain'],new['mode'] = select_domain(s['ip'],s['domain'],manual='' if h=='a' else h)
-                    break
-                except RuntimeError as e:
-                    print(str(e))
+        new['profile']=choose_profile(s['profile'])
+    if option in ('2','4') or (option=='1' and not available(s['ip'],new['profile'],s['port'],s)):
+        new['port']=choose_port(s['ip'],new['profile'],s)
+    if option in ('1','3','4'):
+        set_options(new,s,change=option!='1')
     if node_settings(new)==node_settings(s):
         print('配置未变。')
         return None
     print('\n修改前  '+describe(s)+'\n修改后  '+describe(new))
-    if new['port']!=s['port']:
-        print('请先在安全组和防火墙放行新端口。')
-    print('节点连接可能短暂中断，修改后请重新导入链接。面板账号和密码保持不变。')
+    print('请核对安全组和防火墙。切换可能短暂中断连接，完成后需更新客户端。面板账号密码不变。')
     if ask('确认应用？[y/N]：').lower() not in ('y','yes'):
         print('已取消，未写入面板。')
         return None
     new_secret(new)
     return new
 
+
+def node_listen(s,listen):
+    if s['profile'] in PLAIN and s.get('scope')!='public':
+        return '::1' if ':' in s['ip'] else '127.0.0.1'
+    return listen
+
+def address(s):
+    return node_listen(s,s['ip'])
+
+def inbound_data(s,listen,tid):
+    data=dict(type=TYPES[s['profile']],enable=True,tag=s['tag'],listen=node_listen(s,listen),
+              listen_port=s['port'],tls_id=tid,addrs=[dict(server=address(s),server_port=s['port'],remark='')])
+    data.update(options(s))
+    return data
+
+def expected_tls(s):
+    p=s['profile']
+    if p in REAL:
+        return tls_data(s,s['domain'])
+    if p not in CERT:
+        return None
+    server=dict(enabled=True,server_name=s['domain'])
+    cert=s['cert']
+    if cert.get('self'):
+        server.update(certificate=cert['certificate'],key=cert['key'])
+    else:
+        server.update(cert)
+    if p in UDP or p=='13':
+        server['alpn']=['hysteria'] if p=='8' else ['h2'] if p=='13' else ['h3']
+    digest=hashlib.sha256(json.dumps(server,sort_keys=True).encode()).hexdigest()[:16]
+    return dict(name='TLS-'+s['name']+'-'+digest,server=server,client={})
+
+def tls_matches(s,row):
+    wanted=expected_tls(s)
+    if not wanted:
+        return row is None
+    if not row or row['server']!=wanted['server'] or row['name']!=wanted['name']:
+        return False
+    if s['profile'] in CERT and s['cert'].get('self'):
+        pins=row['client'].get('certificate_public_key_sha256',[])
+        return set(row['client'])=={'certificate_public_key_sha256'} and len(pins)==1 and len(pins[0])>=43
+    return row['client']==wanted['client']
+
+def material(panel,s):
+    p=s['profile']
+    if p in REAL and 'private' not in s:
+        keys=dict(x.split(': ',1) for x in panel.api('keypairs?k=reality'))
+        s['private'],s['pub']=keys['PrivateKey'],keys['PublicKey']
+        check(all(re.fullmatch('[A-Za-z0-9_-]{43}',v) for v in (s['private'],s['pub'])),'密钥生成失败。')
+    if p in CERT and s['cert'].get('self') and 'key' not in s['cert']:
+        pem='\n'.join(panel.api('keypairs?k=tls&o='+url.quote(s['domain'])))
+        parts=re.findall(r'-----BEGIN ([A-Z ]+)-----[\s\S]+?-----END \1-----',pem)
+        check(len(parts)==2 and 'CERTIFICATE' in parts and any('PRIVATE KEY' in a for a in parts),'面板生成证书失败。')
+        s['cert']=dict(self=True)
+        for name in parts:
+            body=re.search('-----BEGIN '+name+'-----[\\s\\S]+?-----END '+name+'-----',pem).group()
+            s['cert']['certificate' if name=='CERTIFICATE' else 'key']=body.splitlines()
+
+def tls_row(panel,s,create=False):
+    wanted=expected_tls(s)
+    if not wanted:
+        return None
+    rows=[t for t in panel.api('tls')['tls'] or [] if t['name']==wanted['name']]
+    if not rows and create:
+        panel.api('save',dict(object='tls',action='new',data=json.dumps(wanted)))
+        return tls_row(panel,s)
+    check(len(rows)==1 and tls_matches(s,rows[0]),'TLS 记录缺失或被手工修改，已停止。')
+    return rows[0]
+
 def edit_records(panel,old,new,listen,ids=None):
-    # 只接管原脚本独占的入站、客户端和 TLS。中断恢复时也只接受已知的过渡状态。
     def rows(kind):
         return panel.api(kind)[kind] or []
     def one(items):
-        check(len(items)==1,'找不到唯一的脚本记录，未覆盖面板中的修改。')
+        check(len(items)==1,'没有找到唯一的独占记录，已停止。')
         return items[0]
-    inbounds = rows('inbounds')
-    inbound = one([r for r in inbounds if r['tag']==old['tag']])
-    iid,tid = inbound['id'],inbound['tls_id']
-    check([r['id'] for r in inbounds if r.get('tls_id')==tid]==[iid] and
-          not any(r.get('tls_id')==tid for r in rows('services')),'TLS 正在被其他入站或服务使用。')
-    client = one([c for c in rows('clients') if iid in (c.get('inbounds') or [])])
-    cid = client['id']
-    current = [iid,tid,cid]
-    check(ids is None or ids==current,'面板记录 ID 已改变，停止写入。')
-    detail = one(panel.api('clients?id='+str(cid))['clients'])
-    check(detail['name']==old['name'] and detail['enable'] and detail['inbounds']==[iid],
-          '客户端被禁用、改名或由多个入站共享。')
-    tls = one([t for t in rows('tls') if t['id']==tid])
-    row = one(panel.api('inbounds?id='+str(iid))['inbounds'])
-    def inbound_data(s):
-        return dict(id=iid,type=protocol_user(s)[0],enable=True,tag=s['tag'],listen=listen,
-                    listen_port=s['port'],tls_id=tid,
-                    addrs=[dict(server=s['ip'],server_port=s['port'],remark='')])
-    choices = [old,new] if ids else [old]
-    cfgs = [dict([protocol_user(v)]) for v in choices]
-    check(detail['config'] in cfgs+[dict(cfgs[0],**cfgs[-1]),dict(cfgs[-1],**cfgs[0])],
-          '客户端协议或凭据已在面板改动，停止写入。')
-    check(tls in [dict(tls_data(v,v['domain']),id=tid) for v in choices],
-          'TLS 配置与记录不符，停止写入。')
-    check({k:v for k,v in row.items() if k!='out_json'} in [inbound_data(v) for v in choices],
-          '入站包含其他设置，停止写入。')
-    return current,detail,row,tls
+    all_in=rows('inbounds')
+    ib=one([r for r in all_in if r['tag']==old['tag']])
+    iid,tid=ib['id'],ib['tls_id']
+    if tid:
+        check([r['id'] for r in all_in if r['tls_id']==tid]==[iid] and
+              not any(r.get('tls_id')==tid for r in rows('services')),'TLS 正在被其他服务使用。')
+    client=one([c for c in rows('clients') if iid in (c.get('inbounds') or [])])
+    cid=client['id']
+    check(not ids or (ids[0]==iid and ids[-1]==cid),'原记录 ID 已更改。')
+    detail=one(panel.api('clients?id='+str(cid))['clients'])
+    check(detail['name']==old['name'] and detail['enable'] and detail['inbounds']==[iid],'客户端已修改或共享。')
+    row=one(panel.api('inbounds?id='+str(iid))['inbounds'])
+    choices=[old,new] if ids else [old]
+    configs=[client_config(v) for v in choices]
+    check(detail['config'] in configs+[dict(configs[0],**configs[-1]),dict(configs[-1],**configs[0])],
+          '客户端凭据与记录不符。')
+    current=one([t for t in rows('tls') if t['id']==tid]) if tid else None
+    clean={k:v for k,v in row.items() if k!='out_json'}
+    check(any(clean==dict(inbound_data(v,listen,tid),id=iid) and tls_matches(v,current) for v in choices),
+          '入站或 TLS 包含手动修改，停止写入。')
+    return [iid,tid,cid],detail,clean
 
 def apply_records(panel,before,target,listen,ids):
     def save(kind,data):
         panel.api('save',dict(object=kind,action='edit',data=json.dumps(data)))
-    (iid,tid,cid),client,row,tls = edit_records(panel,before,target,listen,ids)
-    proto,user = protocol_user(target)
-    # 先补齐目标凭据，再切换原入站，最后清理旧协议。
-    config = dict(client['config'])
-    if config.get(proto)!=user:
-        config[proto] = user
+    (iid,tid,cid),client,row=edit_records(panel,before,target,listen,ids)
+    tls=tls_row(panel,target,True)
+    target_id=tls['id'] if tls else 0
+    if target_id and target_id!=tid:
+        check(not any(r.get('tls_id')==target_id for k in ('inbounds','services')
+                      for r in panel.api(k)[k] or []),'目标 TLS 配置已被其他服务占用。')
+    wanted=client_config(target)
+    config=dict(client['config'],**wanted)
+    if config!=client['config']:
         save('clients',dict(client,config=config))
-    updated = dict(tls_data(target,target['domain']),id=tid)
-    if tls!=updated:
-        save('tls',updated)
-    if row['type']!=proto or row['listen_port']!=target['port']:
-        save('inbounds',dict(row,type=proto,listen_port=target['port'],out_json={},
-                             addrs=[dict(server=target['ip'],server_port=target['port'],remark='')]))
-    if len(config)>1:
-        client = panel.api('clients?id='+str(cid))['clients'][0]
+    next_row=dict(inbound_data(target,listen,target_id),id=iid)
+    if row!=next_row:
+        save('inbounds',dict(next_row,out_json={}))
+    if config!=wanted:
+        client=panel.api('clients?id='+str(cid))['clients'][0]
         check(client['config']==config and client['inbounds']==[iid],'切换期间客户端已变化。')
-        save('clients',dict(client,config={proto:user}))
-    link = configure(panel,target,listen)
-    wait_port(target['port'])
+        save('clients',dict(client,config=wanted))
+    link=configure(panel,target,listen)
+    wait_node(target)
     return link
+
 
 def recover_edit(panel,s,listen):
     pending = s['editing']
@@ -749,12 +966,16 @@ def recover_edit(panel,s,listen):
     return link
 
 def edit_node(panel,s,new,listen):
-    if new['port']!=s['port']:
-        check(free_port(new['port'],':' in s['ip']),'目标端口已被占用，保留原节点。')
-    ids = edit_records(panel,s,new,listen)[0]
-    for key in ('trojan_secret','anytls_secret'):
-        if key in new:
-            s[key] = new[key]
+    check(available(s['ip'],new['profile'],new['port'],s),'目标端口已被占用，保留原节点。')
+    ids=edit_records(panel,s,new,listen)[0]
+    material(panel,new)
+    for key in new:
+        if key.endswith('_secret') or key in ('private','pub','ss_master','snell_psk'):
+            s[key]=new[key]
+    if new['profile'] in REAL and (s['profile'] not in REAL or new['domain']!=s['domain']) and new.get('tls_name')==s.get('tls_name'):
+        new['tls_name']='REALITY-'+secrets.token_hex(10)
+    s.setdefault('tls_name',s['tag'])
+    new.setdefault('tls_name',s['tls_name'])
     new['previous'] = node_settings(s)
     s['editing'] = dict(target=node_settings(new),ids=ids)
     commit(s)
@@ -790,13 +1011,11 @@ def prepare():
     ip, country = locate()
     country, tag = node_location(ip, country)
     profile,port = settings(ip)
-    print('   服务器 %s  节点名称 %s  TCP %d  %s' % (ip,tag,port,PROFILES[profile]))
-    step('选择 REALITY 握手域名')
-    domain, mode = pick_domain(ip,country)
-    print('   已选域名 '+domain)
-    s = dict(version=VERSION, profile=profile, ip=ip, port=port, domain=domain, mode=mode, ranking=3,
-             tag=tag, tls_name='Interactive-Reality-'+secrets.token_hex(3), name='u'+secrets.token_hex(12),
-             uuid=str(uuid.uuid4()), sid=secrets.token_hex(8))
+    s = dict(version=VERSION, profile=profile, ip=ip, port=port, ranking=3,
+             tag=tag,tls_name='Interactive-'+secrets.token_hex(8),name='u'+secrets.token_hex(12),
+             uuid=str(uuid.uuid4()),sid=secrets.token_hex(8))
+    set_options(s,country=country)
+    print('   服务器 '+ip+'  节点 '+tag+'  '+describe(s))
     new_secret(s)
     step('校验官方安装脚本并采用默认设置安装 S-UI '+VERSION)
     code = fetch('https://raw.githubusercontent.com/alireza0/s-ui/'+VERSION+'/install.sh', 200000)
@@ -897,55 +1116,87 @@ def refresh_domain(panel,s):
     commit(s)
     print('   已更换握手域名，请重新导入最新链接。' if changed else '   复测后继续使用原握手域名。')
 
+def connection_info(s,actual,tls):
+    p=s['profile']
+    proto,user=protocol_user(s)
+    links=[v['uri'] for v in actual.get('links') or [] if v.get('type')=='local' and v.get('remark')==s['tag']]
+    if proto=='snell':
+        return '手动配置 Snell v%d\n服务器 %s:%d\nPSK %s\nUserKey %s' % (
+            s['snell_version'],s['ip'],s['port'],s['snell_psk'],user['userkey'])
+    if proto=='shadowtls':
+        return 'ShadowTLS v3 外层参数（需另配内层代理）\n'+json.dumps(dict(type=proto,version=3,
+                server=s['ip'],server_port=s['port'],password=user['password'],
+                tls=dict(enabled=True,server_name=s['domain'])),indent=2)
+    if proto=='vmess':
+        uri=next((l for l in links if l.startswith('vmess://')),'')
+        obj=json.loads(base64.urlsafe_b64decode(uri[8:]+'==='))
+        check(obj['id']==user['uuid'] and obj['add']==s['ip'] and int(obj['port'])==s['port']
+              and obj['tls']=='tls' and obj.get('sni')==s['domain'],'VMess 链接回读失败。')
+        selected=[uri]
+    else:
+        schemes={'shadowsocks':['ss'],'naive':['naive+https'],'socks':['socks5'],'mixed':['socks5','http']}.get(proto,[proto])
+        selected=[]
+        for scheme in schemes:
+            uri=next((l for l in links if l.startswith(scheme+'://')),'')
+            u=url.urlsplit(uri)
+            check(u.hostname==address(s) and u.port==s['port'] and url.unquote(u.fragment)==s['tag'],'面板链接地址不匹配。')
+            q=url.parse_qs(u.query)
+            if proto=='shadowsocks':
+                expected=s['method']+':'+(s['ss_master']+':' if s['method'].startswith('2022') else '')+user['password']
+                valid=base64.urlsafe_b64decode(u.username+'===').decode()==expected
+            elif proto=='hysteria':
+                valid=q.get('auth')==[user['auth_str']]
+            elif proto=='tuic' or 'username' in user:
+                valid=u.username==user.get('uuid',user.get('username')) and u.password==user['password']
+            else:
+                valid=u.username==(user.get('uuid') or user.get('password'))
+            check(valid,'面板链接认证信息不匹配。')
+            if p in REAL:
+                required=dict(security='reality',pbk=s['pub'],sid=s['sid'],sni=s['domain'],fp='chrome')
+                if proto!='anytls': required['type']='tcp'
+                check(all(q.get(k)==[v] for k,v in required.items()),'REALITY 链接参数不匹配。')
+            if p in CERT:
+                check(q.get('peer' if p=='13' else 'sni')==[s['domain']] and not q.get('insecure'),'证书域名不匹配。')
+            if proto=='vless':
+                check(q.get('flow',[])==([FLOW] if p=='1' else []),'Vision 状态不一致。')
+                q.setdefault('encryption',['none'])
+                uri=url.urlunsplit(u._replace(query=url.urlencode(q,doseq=True)))
+            selected.append(uri)
+    if p in CERT and s['cert'].get('self'):
+        pins=tls['client']['certificate_public_key_sha256']
+        out=dict(type=proto,tag=s['tag'],server=s['ip'],server_port=s['port'],
+                 tls=dict(enabled=True,server_name=s['domain'],certificate_public_key_sha256=pins))
+        out.update({k:v for k,v in user.items() if k!='name'})
+        if 'alpn' in tls['server']: out['tls']['alpn']=tls['server']['alpn']
+        if p in ('6','8'): out.update(options(s))
+        selected.append('自签证书：请使用支持公钥固定的客户端。若链接未保留指纹，请使用以下 sing-box 出站配置，勿关闭验证。\n'+json.dumps(out,ensure_ascii=False,indent=2))
+    return '\n'.join(selected)
+
 def configure(panel,s,listen):
-    api = panel.api
-    panel.verify_only = s.get('completed',False)
-    step('核对 REALITY 密钥和 TLS 配置' if panel.verify_only else '生成 REALITY 密钥并创建 TLS 配置')
-    if 'private' not in s:
-        check(not panel.verify_only,'原密钥记录缺失，停止修改。')
-        keys = dict(x.split(': ',1) for x in api('keypairs?k=reality'))
-        s['private'],s['pub'] = keys['PrivateKey'],keys['PublicKey']
-        check(all(re.fullmatch('[A-Za-z0-9_-]{43}',v) for v in (s['private'],s['pub'])), '密钥生成失败。')
+    api=panel.api
+    panel.verify_only=s.get('completed',False)
+    if not panel.verify_only:
+        material(panel,s)
         commit(s)
-    h, port, ip = s['domain'],s['port'],s['ip']
-    wanted = tls_data(s,h)
-    server = wanted['server']
-    tls = panel.ensure('tls',wanted)
-    check(tls['server']==server and tls['client']==wanted['client'],'TLS 配置已改变，停止以保护已有设置。')
-    profile = s['profile']
-    step('核对 '+PROFILES[profile]+' 用户和 TCP 入站')
-    proto,user = protocol_user(s)
-    identity = user.get('uuid') or user['password']
-    c = panel.ensure('clients',dict(name=s['name'],enable=True,config={proto:user},inbounds=[],links=[]))
+    tls=tls_row(panel,s,not panel.verify_only)
+    tid=tls['id'] if tls else 0
+    step('核对 '+describe(s))
+    proto,user=protocol_user(s)
+    config=client_config(s)
+    c=panel.ensure('clients',dict(name=s['name'],enable=True,config=config,inbounds=[],links=[]))
     def detail():
         return api('clients?id='+str(c['id']))['clients'][0]
-    check(c['enable'] and detail()['config'][proto]==user, '用户配置已更改。')
-    inbound = dict(type=proto,enable=True,tag=s['tag'],listen=listen,listen_port=port,
-                   tls_id=tls['id'],addrs=[dict(server=ip,server_port=port,remark='')],out_json={})
-    row = panel.ensure('inbounds',inbound,str(c['id']))
-    step('核对面板分享链接与 sing-box 配置')
-    actual = detail()
-    check(row['id'] in actual['inbounds'] and row['enable'] and row['tls_id']==tls['id'], '入站绑定异常。')
-    configs = api('singbox-config').get('inbounds') or []
-    item = next((x for x in configs if x['tag']==s['tag']),{})
-    check(item.get('type')==proto and item.get('listen_port')==port and item.get('listen')==listen
-          and item.get('tls')==server and user in (item.get('users') or []), '内核配置与预期不一致。')
-    link = next((v['uri'] for v in actual['links'] if v.get('type')=='local' and v.get('remark')==s['tag']),'')
-    u = url.urlsplit(link)
-    q = url.parse_qs(u.query)
-    required = dict(type='tcp',security='reality',pbk=s['pub'],sid=s['sid'],sni=h,fp='chrome')
-    if proto=='anytls':
-        required.pop('type')
-    if profile=='1':
-        required['flow'] = FLOW
-    else:
-        check(not q.get('flow'),'分享链接中存在意外的 Vision 参数。')
-    check(u.scheme==proto and u.hostname==ip and u.port==port and u.username==identity
-          and all(q.get(k)==[v] for k,v in required.items()), '分享链接参数校验失败。')
-    check(url.unquote(u.fragment)==s['tag'], '客户端显示名与入站名称不一致。')
-    if proto=='vless':
-        q.setdefault('encryption',['none'])
-    return url.urlunsplit(u._replace(query=url.urlencode(q,doseq=True),fragment=url.quote(s['tag'],safe='')))
+    check(c['enable'] and detail()['config']==config,'用户配置已更改。')
+    inbound=inbound_data(s,listen,tid)
+    row=panel.ensure('inbounds',dict(inbound,out_json={}),str(c['id']))
+    actual=detail()
+    check(row['id'] in actual['inbounds'] and row['enable'] and row['tls_id']==tid,'入站绑定异常。')
+    item=next((v for v in api('singbox-config').get('inbounds') or [] if v['tag']==s['tag']),{})
+    check(all(item.get(k)==inbound[k] for k in ('type','listen_port','listen')) and
+          item.get('tls')==(tls['server'] if tls else None) and user in (item.get('users') or [])
+          and all(item.get(k)==v for k,v in options(s).items()),'内核配置与预期不一致。')
+    return connection_info(s,actual,tls)
+
 
 def service_processes():
     if OPENRC:
@@ -956,7 +1207,7 @@ def service_processes():
         if pid.isdecimal() and int(pid)>0:
             yield Path('/proc')/pid
 
-def process_owns_port(proc,port):
+def process_owns_port(proc,port,kind='tcp'):
     try:
         if not (proc/'exe').samefile(BINARY):
             return False
@@ -964,23 +1215,27 @@ def process_owns_port(proc,port):
         for f in (proc/'fd').iterdir():
             with contextlib.suppress(FileNotFoundError):
                 sockets.add(os.readlink(f))
-        for name in ('tcp','tcp6'):
+        for name in (kind,kind+'6'):
             table = proc/'net'/name
             if table.exists():
                 for line in table.read_text().splitlines()[1:]:
                     cols = line.split()
-                    if cols[3]=='0A' and int(cols[1].split(':')[1],16)==port and 'socket:['+cols[9]+']' in sockets:
+                    if cols[3]==('0A' if kind=='tcp' else '07') and int(cols[1].split(':')[1],16)==port and 'socket:['+cols[9]+']' in sockets:
                         return True
     except OSError:
         pass
     return False
 
-def wait_port(port):
+def wait_node(s):
+    for kind in nets(s['profile']):
+        wait_port(s['port'],kind)
+
+def wait_port(port,kind='tcp'):
     for _ in range(40):
-        if any(process_owns_port(p,port) for p in service_processes()):
+        if any(process_owns_port(p,port,kind) for p in service_processes()):
             return
         time.sleep(0.5)
-    raise RuntimeError('S-UI 未监听 TCP '+str(port)+'，请检查 '+SERVICE_HINT+'。')
+    raise RuntimeError('S-UI 未监听 '+kind.upper()+' '+str(port)+'，请检查 '+SERVICE_HINT+'。')
 
 def uninstall():
     import shutil, sqlite3, tempfile
@@ -1000,10 +1255,9 @@ def uninstall():
     with contextlib.closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as con:
         row = con.execute('SELECT config FROM clients WHERE name=?',(s['name'],)).fetchone()
         if s.get('completed'):
-            proto = {'3':'trojan','4':'anytls'}.get(s.get('profile'),'vless')
-            field = 'uuid' if proto=='vless' else 'password'
-            secret = s.get('uuid' if proto=='vless' else proto+'_secret')
-            check(row and secret and json.loads(row[0]).get(proto,{}).get(field)==secret,
+            s.setdefault('profile','1')
+            proto,user=protocol_user(s)
+            check(row and json.loads(row[0]).get(proto)==user,
                   '数据库与本脚本创建的节点不匹配，已停止卸载。')
         else:
             check(s.get('username') and con.execute('SELECT 1 FROM users WHERE username=?',
@@ -1056,6 +1310,64 @@ def uninstall():
     (backup/'panel'/'sui').unlink()
     print('S-UI 已卸载。数据库和凭据备份在 '+str(backup)+'（仅 root 可访问）。')
 
+def cloud_token():
+    import getpass,warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("error",getpass.GetPassWarning)
+        token=getpass.getpass('Cloudflare Tunnel 令牌（隐藏输入）：').strip()
+    check(token and token!='q' and not any(c.isspace() for c in token),'未提供有效令牌。')
+    return token
+
+def auxiliary(panel,s):
+    print('独立入站不替换当前节点，不生成客户端。以后请在面板中管理或删除。')
+    print('1. Direct   2. TUN   3. Redirect   4. TProxy   5. Cloudflared')
+    n=ask('选择类型 [0 退出]：')
+    if n in ('','0'): return
+    check(n in ('1','2','3','4','5'),'编号无效。')
+    proto=('direct','tun','redirect','tproxy','cloudflared')[int(n)-1]
+    default='sui-'+proto+'-'+secrets.token_hex(3)
+    tag=ask('入站名称 ['+default+']：') or default
+    check(re.fullmatch(r'[A-Za-z0-9_.-]{1,63}',tag),'名称请使用英文、数字、点、下划线或短横线。')
+    def find():
+        return [r for r in panel.api('inbounds')['inbounds'] or [] if r['tag']==tag]
+    check(not find(),'入站名称已存在。')
+    fields=dict(type=proto,tag=tag,tls_id=0,addrs=[],out_json={})
+    if proto=='tun':
+        print('需 /dev/net/tun 和网络管理权限。不会开启自动路由，请自行配置路由。')
+        iface=ask('接口名称 [suitun0]：') or 'suitun0'
+        check(re.fullmatch(r'[A-Za-z0-9_-]{1,15}',iface) and not os.path.exists('/sys/class/net/'+iface),'接口名称无效或已存在。')
+        addr=str(ipaddress.ip_interface(ask('接口地址 CIDR [172.30.0.1/30]：') or '172.30.0.1/30'))
+        fields.update(interface_name=iface,address=[addr],stack='system',auto_route=False,mtu=1500)
+    elif proto=='cloudflared':
+        fields.update(protocol=('auto','quic','http2')[number('传输 1 自动  2 QUIC  3 HTTP/2',1,3)-1],token=cloud_token())
+        print('令牌将保存在本地面板。启用后将连接 Cloudflare，请先核对隧道和访问权限。')
+    else:
+        kind='tcp'
+        if proto!='redirect':
+            kind=('tcp','udp')[number('网络 1 TCP  2 UDP',1,2)-1]
+            fields.update(network=kind)
+        port=number('本机监听端口',10800+int(n))
+        check(port not in (2095,2096) and free_port(port,False,kind),'监听端口不可用。')
+        fields.update(listen='127.0.0.1',listen_port=port)
+        if proto=='direct':
+            host=ask('转发到域名或 IP：').lower()
+            try: host=str(ipaddress.ip_address(host))
+            except ValueError: check(valid_hostname(host),'目标地址无效。')
+            fields.update(override_address=host,override_port=number('目标端口',443))
+        else:
+            print('透明代理需要 Linux 权限及配套转发规则。脚本不会更改路由或防火墙。')
+    fields['enable']=ask('创建后立即启用？[y/N]：').lower()=='y'
+    print('即将新增',json.dumps({k:v for k,v in fields.items() if k not in ('token','out_json','addrs','tls_id')}))
+    if ask('确认创建？[y/N]：').lower()!='y': return
+    check(not find(),'入站名称已存在。')
+    panel.api('save',dict(object='inbounds',action='new',data=json.dumps(fields),initUsers=''))
+    rows=find()
+    check(len(rows)==1,'请在面板核实新增入站。')
+    item=panel.api('inbounds?id='+str(rows[0]['id']))['inbounds'][0]
+    check(all(item.get(k)==fields[k] for k in ('tag','type','enable')),'请在面板核实入站状态。')
+    print('已创建独立入站',tag,'已启用' if fields['enable'] else '未启用')
+
+
 def main():
     check(sys.version_info >= (3,8), '需要 Python 3.8 或更新版本。')
     if ACTION=='uninstall':
@@ -1090,18 +1402,18 @@ def main():
             if 'pending' in s:
                 refresh_domain(panel,s)
             link = configure(panel,s,listen)
-            wait_port(s['port'])
+            wait_node(s)
         else:
-            check(s.get('private') and s.get('pub'),'原节点密钥缺失，已停止。')
+            check(s['profile'] not in REAL or (s.get('private') and s.get('pub')),'原节点密钥缺失，已停止。')
             link = configure(panel,s,listen)
-            new = choose_changes(s)
+            new = choose_changes(s,panel)
             if new is None:
                 return
             if new!=s:
                 step('更新原节点并验证')
                 link = edit_node(panel,s,new,listen)
             else:
-                wait_port(s['port'])
+                wait_node(s)
     finally:
         with contextlib.suppress(Exception):
             panel.api('logout')
@@ -1110,17 +1422,16 @@ def main():
                '面板地址          '+panel_url(s)+'\n'
                '管理账号          '+s['username']+'\n管理密码          '+s['password']+'\n'
                '入站及客户端名称  '+s['tag']+'\n'
-               '节点              '+('['+ip+']' if ':' in ip else ip)+':'+str(s['port'])+' TCP\n'
-               '握手网站          https://'+s['domain']+'/\n'
-               '网站内容          '+s['mode']+'\n'
-               '客户端导入链接\n'+link+'\n')
+               '节点地址          '+address(s)+'\n'
+               '节点参数          '+describe(s)+'\n'
+               '连接信息\n'+link+'\n')
     write(RESULT,summary)
     s['completed'] = True
     commit(s)
     print('\n本机配置和监听检查通过。凭据和链接保存在 '+str(RESULT)+'（600）。')
     if sys.stdout.isatty() or ENV('SSH_CONNECTION') or ENV('SUI_SHOW')=='1':
         print(summary)
-    print('请在云安全组和主机防火墙放行节点 TCP '+str(s['port'])+
+    print(('仅监听本机，请勿开放此端口' if address(s)!=ip else '请在云安全组和主机防火墙放行节点 '+network(s['profile'])+' '+str(s['port']))+
           '，限制管理端口 2095 和订阅端口 2096。未修改防火墙，公网连通性需从客户端验证。')
 
 if __name__=='__main__':
