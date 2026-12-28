@@ -234,7 +234,7 @@ def node_location(ip, country):
 # 仅使用无地区后缀的常见通用域名。主站和同站跳转共享一个地区排名。
 ROOT_RE = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:com|org|net|store|games?|shop|online|app|tech|global|info|xyz|media|news|cloud|digital|world|live|video)')
 REGIONAL = re.compile(r'hongkong|taiwan|china|japan|tokyo|singapore|korea|london|america|australia|canada|europe|germany|france|malaysia|brazil|india|russia|thailand|vietnam|indonesia|newyork|shanghai|beijing|macau|macao|asia|(?:^|-)(?:[a-z]{2}|usa|uk|nyc|hkg|aus|eng|emea|apac)(?:-|$)|^(?:hk|tw|jp|sg|kr|cn|nyc)(?=[a-z0-9])')
-UNSUITABLE = re.compile(r'porn|xxx|xhamster|xvideos|xnxx|hentai|onlyfans|casino|betting|gambl|paypal|bank|crypto|wallet|^xn--')
+UNSUITABLE = re.compile(r'samsung|porn|xxx|xhamster|xvideos|xnxx|hentai|onlyfans|casino|betting|gambl|paypal|bank|crypto|wallet|^xn--')
 def root_of(host):
     return '.'.join(host.split('.')[-2:])
 
@@ -265,7 +265,7 @@ def ranked_sites(country):
 
 # 名称只影响检查次序，实际类别由首页正文和链接决定。
 GAME_HINT = re.compile(r'game|gaming|steam|playstation|xbox|nintendo|blizzard|roblox|minecraft|epic|gog$|itch$|ubisoft|battle|fortnite|netease|hoyoverse|garena|^ea$')
-OTHER_HINT = re.compile(r'shop|store|mall|market|auto|motor|cars?|amazon|ebay|etsy|alibaba|taobao|walmart|samsung|apple|huawei|bestbuy|target|rakuten|shopee')
+OTHER_HINT = re.compile(r'shop|store|mall|market|auto|motor|cars?|amazon|ebay|etsy|alibaba|taobao|walmart|apple|huawei|bestbuy|target|rakuten|shopee')
 def candidates(country,exclude=''):
     ranks = ranked_sites(country)
     hosts = [h for h in ranks if h==root_of(h) and site_ok(h) and h!=root_of(exclude)]
@@ -286,11 +286,19 @@ class Homepage(html.parser.HTMLParser):
         self.in_title = self.in_body = self.redirect = False
         self.links = self.features = 0
         self.actions = []
+        self.scripts = []
+        self.primary_urls = []
         self.action = None
 
     def handle_starttag(self,tag,attrs):
         if tag=='meta' and (dict(attrs).get('http-equiv') or '').lower()=='refresh':
             self.redirect = True
+        if tag in ('link','meta'):
+            a = dict(attrs)
+            if tag=='link' and 'canonical' in (a.get('rel') or '').lower().split():
+                self.primary_urls.append(a.get('href') or '')
+            if tag=='meta' and (a.get('property') or '').lower()=='og:url':
+                self.primary_urls.append(a.get('content') or '')
         if tag=='title' and not self.in_body:
             self.in_title = True
         if tag in self.ignored:
@@ -320,6 +328,8 @@ class Homepage(html.parser.HTMLParser):
             self.skip.pop()
 
     def handle_data(self,data):
+        if self.skip and self.skip[-1]=='script':
+            self.scripts.append(data)
         if self.in_title:
             self.title.append(data)
         elif self.in_body and not self.skip:
@@ -339,9 +349,21 @@ BAD_TITLE = (r'index of|directory listing|parent directory|apache2? (?:test|defa
              r'parking page|parked domain|sign in|log in|login|验证码|人机验证|拒绝访问|域名出售|目录索引|'
              r'\b(?:401|403|404|429|500|502|503)\b')
 
-def classify(html):
+def classify(html,host=''):
     parsed = Homepage()
     parsed.feed(html)
+    # 不执行页面脚本。保守排除内联导航和指向地区页的主链接。
+    for js in parsed.scripts:
+        if re.search(r'\blocation\s*(?:\.\s*(?:href|pathname)\s*)?=(?!=)|'
+                     r'\blocation\s*\.\s*(?:assign|replace)\s*\(|'
+                     r'(?:geo|country|locale|region)[_-]?redirect|redirect[_-]?(?:byip|country|locale|region)',js,re.I):
+            return None
+    if host:
+        for link in parsed.primary_urls:
+            target = url.urlsplit(url.urljoin('https://'+host+'/',link))
+            if (not target.hostname or root_of(target.hostname)!=root_of(host) or
+                    not site_ok(target.hostname) or target.path not in ('','/') or target.query):
+                return None
     title = ' '.join(''.join(parsed.title).split())
     title = ''.join(c for c in title if not unicodedata.category(c).startswith('C'))
     text = ' '.join(' '.join(parsed.body).split())
@@ -374,12 +396,13 @@ def redirect_target(base,host,path,location):
     u = url.urlsplit(url.urljoin('https://'+host+path,location))
     if (u.scheme!='https' or not u.hostname or u.username is not None or u.port not in (None,443)
             or root_of(u.hostname)!=base or not site_ok(u.hostname) or u.query or u.fragment
-            or not re.fullmatch(r'/[A-Za-z0-9_./%-]{0,180}',u.path or '/')):
+            or u.path not in ('','/') or host!=base or u.hostname==host
+            or not re.fullmatch(r'(?:https:)?//[a-zA-Z0-9.-]+(?::443)?/?',location)):
         return None
-    return u.hostname,u.path or '/'
+    return u.hostname,'/'
 
 def read_homepage(host,addr,ctx,path):
-    # 连接已检查的公网 IP，保留证书校验，交给调用方核对同站跳转。
+    # 仅允许主域名一次跳到同站通用子域的根路径，最终首页必须直接返回 200。
     with socket.create_connection((addr,443),timeout=4) as sock:
         with ctx.wrap_socket(sock,server_hostname=host) as tls:
             tls.sendall(('GET '+path+' HTTP/1.1\r\nHost: '+host+'\r\nAccept: text/html\r\n'
@@ -404,7 +427,7 @@ def read_homepage(host,addr,ctx,path):
                     if not chunk:
                         break
                     data.extend(chunk)
-                return classify(data.decode('utf-8','replace')),None
+                return classify(data.decode('utf-8','replace'),host),None
 
 def fastest(hosts,visit,sample):
     with futures.ThreadPoolExecutor(max_workers=4) as pool:
@@ -513,7 +536,7 @@ def prepare():
     print('   服务器 %s  节点名称 %s  TCP %d' % (ip,tag,port))
     step('选择 REALITY 握手域名')
     domain, mode = select_domain(ip,'',country)
-    s = dict(version=VERSION, ip=ip, port=port, domain=domain, mode=mode, ranking=1,
+    s = dict(version=VERSION, ip=ip, port=port, domain=domain, mode=mode, ranking=2,
              tag=tag, tls_name='VLESS-Reality-'+secrets.token_hex(3), name='u'+secrets.token_hex(12),
              uuid=str(uuid.uuid4()), sid=secrets.token_hex(8))
     step('校验官方安装脚本并采用默认设置安装 S-UI '+VERSION)
@@ -599,7 +622,7 @@ def refresh_domain(panel,s):
         check(row==old or ('pending' in s and row==dict(tls_data(s,s['pending'][0]),id=row['id'])),
               '原 TLS 配置已手动修改，已停止。')
     # 旧版本更新中断，先核对面板，再按当地排名重选。
-    if 'pending' in s and not s.get('pending_local'):
+    if 'pending' in s and s.get('pending_local')!=2:
         pending = s.pop('pending')
         if row and row!=old:
             s['domain'],s['mode'] = pending
@@ -607,7 +630,7 @@ def refresh_domain(panel,s):
     # 在写 API 前保存意图，断线后可以通过回读判断更新是否生效。
     if 'pending' not in s:
         s['pending'] = list(select_domain(s['ip'],s['domain'] if ACTION=='refresh' else ''))
-        s['pending_local'] = True
+        s['pending_local'] = 2
         commit(s)
     new,mode = s['pending']
     check(site_ok(new),'新域名不符合名称规则。')
@@ -617,7 +640,7 @@ def refresh_domain(panel,s):
             api('save',dict(object='tls',action='edit',data=json.dumps(updated)))
             check(current()==updated,'新域名回读失败，重新运行可核对实际配置。')
     changed = new!=s['domain']
-    s.update(domain=new,mode=mode,ranking=1)
+    s.update(domain=new,mode=mode,ranking=2)
     s.pop('pending_local',None)
     del s['pending']
     commit(s)
@@ -792,7 +815,7 @@ def main():
     try:
         step('保存已验证的面板登录信息')
         save_admin_md(s)
-        if ACTION=='refresh' or 'pending' in s or s.get('completed') or not s.get('ranking'):
+        if ACTION=='refresh' or 'pending' in s or s.get('completed') or s.get('ranking')!=2:
             step('重新筛选握手域名并更新原节点')
             refresh_domain(panel,s)
         link = configure(panel,s,'::' if ':' in s['ip'] else '0.0.0.0')
