@@ -1,19 +1,19 @@
 # sui-auto
 
-用 `root` 登录 VPS，确保已安装 `bash` 和 `curl`。一键版安装后可直接用下方命令重新测速或更换域名，保留面板账号和密码。
+用 `root` 登录 VPS，确保已安装 `bash` 和 `curl`。请在 Bash 中按需选择一条命令执行。Alpine 默认使用 ash，先输入 `bash` 再粘贴命令。一键版安装后可直接用下方命令重新测速或更换域名，保留面板账号和密码。
 
 ## 一键版本
 
 ### 一键安装
 
 ```bash
-bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-auto/main/sui-auto.sh | bash'
+bash <(curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-auto/main/sui-auto.sh)
 ```
 
 ### 更换域名
 
 ```bash
-bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-auto/main/sui-auto.sh | bash -s refresh'
+bash <(curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-auto/main/sui-auto.sh) refresh
 ```
 
 ### 一键卸载（永久删除整个面板，不备份）
@@ -21,7 +21,7 @@ bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/HalfStepTatian
 **执行后立即删除所有节点、账号和数据库，无需再次确认，无法通过脚本恢复。**
 
 ```bash
-bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-auto/main/sui-auto.sh | bash -s uninstall'
+bash <(curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-auto/main/sui-auto.sh) uninstall
 ```
 
 ## 交互版本
