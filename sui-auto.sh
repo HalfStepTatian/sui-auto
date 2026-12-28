@@ -111,7 +111,20 @@ def write(path, data):
 def commit(s):
     write(STATE, json.dumps(s, indent=2) + '\n')
 
+def panel_url(s):
+    ip = ipaddress.ip_address(s['ip'])
+    host = '['+str(ip)+']' if ip.version==6 else str(ip)
+    return 'http://'+host+':2095/app/'
+
 def admin_markdown(s):
+    return ('# S-UI 面板登录信息\n\n'
+            '- 面板地址 '+panel_url(s)+'\n'
+            '- 管理账号 `' + s['username'] + '`\n'
+            '- 管理密码 `' + s['password'] + '`\n\n'
+            '默认 HTTP 未加密，请通过可信网络访问，限制管理端口来源。\n'
+            '请妥善保管此文件。手动修改密码后，此处记录不会自动更新。\n').encode('utf-8')
+
+def legacy_admin_markdown(s):
     content = ('# S-UI 面板登录信息\n\n'
                '- 面板地址（通过 SSH 隧道） ' + PANEL + '/app/\n'
                '- 管理账号 `' + s['username'] + '`\n'
@@ -122,8 +135,9 @@ def admin_markdown(s):
     return content.encode('utf-8')
 
 def save_admin_md(s):
-    # 只新建文件，保留用户已有的同名文档。进程 umask 为 077。
+    # 仅迁移与旧版模板和当前凭据完全一致的文档。
     payload = admin_markdown(s)
+    legacy = legacy_admin_markdown(s)
     for path in (ADMIN_MD, ADMIN_MD.with_name('sui-admin-auto.md')):
         try:
             with path.open('xb') as f:
@@ -131,7 +145,15 @@ def save_admin_md(s):
                 f.write(payload)
         except FileExistsError:
             if (path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1
-                    or path.stat().st_size != len(payload) or path.read_bytes() != payload):
+                    or path.stat().st_size not in (len(payload),len(legacy))):
+                continue
+            old = path.read_bytes()
+            if old == legacy:
+                import tempfile
+                with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as f:
+                    f.write(payload)
+                os.replace(f.name,path)
+            elif old != payload:
                 continue
             path.chmod(0o600)
         print('面板登录信息已保存到 '+str(path)+'（600，仅 root 可读写）。')
@@ -241,23 +263,17 @@ def ranked_sites(country):
         raise RuntimeError(country+' 地区榜下载或校验失败，不使用其他地区或固定名单。') from e
     return ranks
 
-# 名称只影响取样次序，实际类别由首页正文和链接决定。
+# 名称只影响检查次序，实际类别由首页正文和链接决定。
 GAME_HINT = re.compile(r'game|gaming|steam|playstation|xbox|nintendo|blizzard|roblox|minecraft|epic|gog$|itch$|ubisoft|battle|fortnite|netease|hoyoverse|garena|^ea$')
 OTHER_HINT = re.compile(r'shop|store|mall|market|auto|motor|cars?|amazon|ebay|etsy|alibaba|taobao|walmart|samsung|apple|huawei|bestbuy|target|rakuten|shopee')
 def candidates(country,exclude=''):
     ranks = ranked_sites(country)
     hosts = [h for h in ranks if h==root_of(h) and site_ok(h) and h!=root_of(exclude)]
     check(hosts,'地区前 100 名中没有符合域名规则的网站。')
-    rng = secrets.SystemRandom()
-    rng.shuffle(hosts)
-    game = [h for h in hosts if GAME_HINT.search(h.split('.')[0])]
-    rest = [h for h in hosts if h not in game]
-    other = [h for h in rest if OTHER_HINT.search(h.split('.')[0])]
-    # 保留随机抽样名额，让任何合规的新站都有机会被选中。
-    chosen = game[:12]
-    chosen += other[:min(5,max(0,10-len(chosen)))]
-    chosen += [h for h in rest if h not in chosen][:12-len(chosen)]
-    return chosen,ranks
+    def priority(h):
+        label = h.split('.')[0]
+        return 0 if GAME_HINT.search(label) else 1 if OTHER_HINT.search(label) else 2
+    return sorted(hosts,key=priority),ranks
 
 # 只读 HTML 正文，不执行网页脚本，不请求页面内的图片或其他资源。
 class Homepage(html.parser.HTMLParser):
@@ -394,7 +410,6 @@ def fastest(hosts,visit,sample):
     with futures.ThreadPoolExecutor(max_workers=4) as pool:
         valid = []
         # 首轮优先核对游戏候选。游戏下载站通过复测即可提前结束。
-        count = sum(bool(GAME_HINT.search(h.split('.')[0])) for h in hosts)
         def choose(priority):
             group = sorted(v for v in valid if v[0]==priority)
             for i in range(0,len(group),3):
@@ -407,7 +422,9 @@ def fastest(hosts,visit,sample):
                     avg,h,title,path = min(scores)
                     print('   TLS 1.3 + h2，两次平均握手 %.1f ms' % avg)
                     return h,ORDER[priority],title,path
-        for batch in (hosts[:count],hosts[count:]):
+        for offset in range(0,len(hosts),4):
+            batch = hosts[offset:offset+4]
+            print('   核对首页 %d–%d / %d' % (offset+1,offset+len(batch),len(hosts)))
             valid.extend(filter(None,pool.map(visit,batch)))
             winner = choose(0)
             if winner:
@@ -745,7 +762,7 @@ def uninstall():
             archive(log,'s-ui.log')
     if s.get('username') and s.get('password'):
         for md in (ADMIN_MD,ADMIN_MD.with_name('sui-admin-auto.md')):
-            if not md.is_symlink() and md.is_file() and md.stat().st_size<4096 and md.read_bytes()==admin_markdown(s):
+            if not md.is_symlink() and md.is_file() and md.stat().st_size<4096 and md.read_bytes() in (admin_markdown(s),legacy_admin_markdown(s)):
                 archive(md,md.name)
     archive(app,'panel')
     archive(BASE,'installer')
@@ -784,13 +801,11 @@ def main():
         with contextlib.suppress(Exception):
             panel.api('logout')
     ip = s['ip']
-    addr = '['+ip+']' if ':' in ip else ip
     summary = ('S-UI '+VERSION+' | VLESS + REALITY + Vision\n'
-               '面板（SSH 隧道）  http://127.0.0.1:2095/app/\n'
-               '本地隧道命令      ssh -N -L 2095:127.0.0.1:2095 root@'+ip+'\n'
+               '面板地址          '+panel_url(s)+'\n'
                '管理账号          '+s['username']+'\n管理密码          '+s['password']+'\n'
                '入站及客户端名称  '+s['tag']+'\n'
-               '节点              '+addr+':'+str(s['port'])+' TCP\n'
+               '节点              '+('['+ip+']' if ':' in ip else ip)+':'+str(s['port'])+' TCP\n'
                '握手网站          https://'+s['domain']+'/\n'
                '网站内容          '+s['mode']+'\n'
                '客户端导入链接\n'+link+'\n')
