@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # S-UI v1.7.1 | Alpine + OpenRC / Debian / Ubuntu | bash sui-auto.sh
-# 可选：SUI_IP=公网IP SUI_PORT=8443 SUI_DOMAINS=域名1,域名2 bash sui-auto.sh
+# 可选：SUI_IP=公网IP SUI_PORT=8443 bash sui-auto.sh
+# bash sui-auto.sh --refresh-domain  重新筛选已安装节点的域名
+# bash sui-auto.sh --uninstall       停止并卸载，备份至 /root
 set -Eeuo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export DEBIAN_FRONTEND=noninteractive SUI_LANG=en LC_ALL=C.UTF-8
@@ -8,6 +10,13 @@ unset SUI_DB_FOLDER SUI_DEBUG BASH_ENV
 umask 077
 die() { printf '错误：%s\n' "$*" >&2; exit 1; }
 [[ $EUID == 0 ]] || die '需要 root 权限，请用 sudo bash sui-auto.sh。'
+case "${1:-}" in
+    ''|--install) export SUI_ACTION=install ;;
+    --refresh-domain) export SUI_ACTION=refresh ;;
+    --uninstall) export SUI_ACTION=uninstall ;;
+    *) die '用法：bash sui-auto.sh [--install|--refresh-domain|--uninstall]' ;;
+esac
+[[ $# -le 1 ]] || die '只接受一个操作参数。'
 if [[ -r /etc/os-release ]]; then
     . /etc/os-release
 elif [[ -r /usr/lib/os-release ]]; then
@@ -32,6 +41,9 @@ printf '检测到 %s | %s | %s\n' "${PRETTY_NAME:-$ID}" "$(uname -m)" "$SUI_INIT
 case "$(uname -m)" in x86_64|aarch64|arm64) ;; *) die '仅支持 amd64 和 arm64。';; esac
 cd /root
 [[ ! -L /root/.sui-auto ]] || die '状态目录不能是符号链接。'
+if [[ "$SUI_ACTION" != install ]]; then
+    [[ -f .sui-auto/state.json && ! -L .sui-auto/state.json ]] || die '找不到本脚本的安装记录，未改动现有服务。'
+fi
 mkdir -p /root/.sui-auto
 chmod 700 /root/.sui-auto
 if [[ ! -f .sui-auto/state.json && ! -f .sui-auto/installer.log ]]; then
@@ -46,7 +58,9 @@ if [[ ! -f .sui-auto/state.json && ! -f .sui-auto/installer.log ]]; then
         die '发现正在运行的 sing-box。'
     fi
 fi
-if ! command -v python3 >/dev/null || ! command -v curl >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
+if [[ "$SUI_ACTION" == uninstall ]]; then
+    command -v python3 >/dev/null || die '卸载前需要恢复 python3。'
+elif ! command -v python3 >/dev/null || ! command -v curl >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
     if [[ "$manager" == apk ]]; then
         (umask 022; apk add --no-cache python3 curl ca-certificates)
     else
@@ -69,6 +83,7 @@ VERSION = 'v1.7.1'
 INSTALL_SHA = 'dd006096233be273514f476fcc804b17c158d9133de5192f86a61c80415abcdb'
 FLOW = 'xtls-rprx-vision'
 ENV = os.environ.get
+ACTION = ENV('SUI_ACTION','install')
 OPENRC = ENV('SUI_INIT') == 'openrc'
 STATUS = ['rc-service','s-ui','status'] if OPENRC else ['systemctl','is-active','--quiet','s-ui']
 SERVICE_HINT = ('rc-service s-ui status 和 /var/log/s-ui.log' if OPENRC
@@ -93,7 +108,7 @@ def write(path, data):
 def commit(s):
     write(STATE, json.dumps(s, indent=2) + '\n')
 
-def save_admin_md(s):
+def admin_markdown(s):
     content = ('# S-UI 面板登录信息\n\n'
                '- 面板地址（通过 SSH 隧道） ' + PANEL + '/app/\n'
                '- 管理账号 `' + s['username'] + '`\n'
@@ -101,8 +116,11 @@ def save_admin_md(s):
                '在本地电脑运行以下命令，并保持连接。\n\n'
                '```bash\nssh -N -L 2095:127.0.0.1:2095 root@' + s['ip'] + '\n```\n\n'
                '请妥善保管此文件。手动修改密码后，此处记录不会自动更新。\n')
+    return content.encode('utf-8')
+
+def save_admin_md(s):
     # 只新建文件，保留用户已有的同名文档。进程 umask 为 077。
-    payload = content.encode('utf-8')
+    payload = admin_markdown(s)
     for path in (ADMIN_MD, ADMIN_MD.with_name('sui-admin-auto.md')):
         try:
             with path.open('xb') as f:
@@ -200,39 +218,75 @@ def hot_domains():
                 hot.add(name.lower())
             return hot
 
-def domain_ok(h):
-    return (h and len(h) <= 253 and '.' in h and h.split('.')[-1].isalpha()
-            and all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', x) for x in h.split('.')))
+# 只接受已检查的完整主机名，禁止拼接地区前缀、机房代号或地域后缀。
+# 这些名称仍须通过实时镜像目录、Tranco 和本机 TLS 测试。
+REVIEWED = frozenset("""
+arch-mirror.wtako.net arch.alhp.dev arch.goober.cloud arch.hugeblank.dev
+arch.ljkx.org arch.s-levi.com arch.unixpeople.org arch.yhtez.xyz arch.yourlabs.org
+archlinux-mirror.techticity.com archlinux.doridian.net archlinux.roshak.xyz
+archlinux.mirror.server24.net archlinux.mirror.wearetriple.com archmirror1.octyl.net
+cdnmirror.com ftpmirror.infania.net mirror.alldaydev.com mirror.alwyzon.net
+mirror.citrahost.com mirror.clientvps.com mirror.colonelhosting.com mirror.cosmiclinux.com
+mirror.cspacehostings.com mirror.famaserver.com mirror.freedif.org mirror.funami.tech
+mirror.givebytes.net mirror.group.one mirror.hemino.net mirror.hosthink.net
+mirror.kalem.dev mirror.keiminem.com mirror.limda.net mirror.lyrahosting.com
+mirror.mangohost.net mirror.marcusn.net mirror.moson.org mirror.osbeck.com
+mirror.pilotfiber.com mirror.pseudoform.org mirror.raiolanetworks.com mirror.server.net
+mirror.sinirlan.net mirror.siwoo.org mirror.spicernetworks.net mirror.sunred.org
+mirror.trapmaid.org mirror.verinomi.com mirror.xenyth.net mirror.zyner.org
+mirror2.evolution-host.com mirrors.cat.net mirrors.logal.dev mirrors.nxtgen.com
+mirrors.nxthost.com mirrors.ostentiaz.net mirrors.pidginhost.com mirrors.purring.online
+mirrors.vpspulse.com yonderly.org zxcvfdsa.com
+""".split())
 
-def candidates(country, ipv6):
+def candidates(ipv6,exclude=''):
     manual = ENV('SUI_DOMAINS','').strip()
+    allowed = REVIEWED
     if manual:
-        hosts = list(dict.fromkeys(x.strip().lower() for x in manual.split(',')))
-        check(1 <= len(hosts) <= 12 and all(map(domain_ok,hosts)), '请提供 1–12 个逗号分隔的域名，不带协议或端口。')
-        return hosts, '指定候选'
-    data = json.loads(fetch('https://archlinux.org/mirrors/status/json/', 4000000))
+        allowed = set(x.strip().lower() for x in manual.split(','))
+        check(1 <= len(allowed) <= 12 and allowed <= REVIEWED, '指定候选不在无地区标识名单内，请取消 SUI_DOMAINS。')
+    try:
+        data = json.loads(fetch('https://archlinux.org/mirrors/status/json/', 4000000))
+        check(isinstance(data.get('urls'),list),'目录格式错误。')
+    except Exception as e:
+        raise RuntimeError('无法读取镜像目录，请检查到 archlinux.org 的连接后重试。') from e
     try:
         hot = hot_domains()
-        mode = '已排除 Tranco 前 10 万域名及其子域名'
-    except Exception:
-        hot = set()
-        mode = '排名不可用，使用小众镜像候选，热度未验证'
+    except Exception as e:
+        raise RuntimeError('Tranco 排名获取失败，未使用未经排名检查的域名。请稍后重试。') from e
+    mode = '无地区标识，已排除 Tranco 前 10 万及其子域名'
     print('   ' + mode)
-    local, other = [], []
+    hosts = set()
     for m in data['urls']:
         if (not m.get('active') or m.get('protocol') != 'https' or
             not m.get('ipv6' if ipv6 else 'ipv4') or (m.get('completion_pct') or 0) < 0.97):
             continue
-        h = url.urlsplit(m['url']).hostname
-        if not domain_ok(h) or any('.'.join(h.split('.')[i:]) in hot for i in range(h.count('.'))):
+        endpoint = url.urlsplit(m['url'])
+        h = endpoint.hostname
+        if h not in allowed or h == exclude or endpoint.scheme != 'https' or endpoint.port not in (None,443):
             continue
-        (local if country and m['country_code'] == country else other).append(h)
-    for group in (local, other):
-        secrets.SystemRandom().shuffle(group)
-    return list(dict.fromkeys(local + other))[:12], mode
+        if any('.'.join(h.split('.')[i:]) in hot for i in range(h.count('.'))):
+            continue
+        hosts.add(h)
+    check(hosts,'实时目录中没有符合名称和排名要求的可用域名。')
+    return secrets.SystemRandom().sample(sorted(hosts),min(len(hosts),12)), mode
 
-def select_domain(ip, country):
-    hosts, mode = candidates(country, ':' in ip)
+def fastest(hosts, sample):
+    with futures.ThreadPoolExecutor(max_workers=4) as pool:
+        good = sorted(filter(None, pool.map(sample, hosts)))
+        finalists = good[:3]
+        scores = []
+        for (ms,h),again in zip(finalists,pool.map(sample,[h for _,h in finalists])):
+            if again:
+                scores.append(((ms+again[0])/2,h))
+    check(scores,'没有候选连续通过两次 TLS 1.3 和 HTTP/2 检查。保留现有配置，请稍后重试。')
+    avg,h = min(scores)
+    print('   TLS 1.3 + h2 首轮通过 %d/%d，选用 %s，两次平均握手 %.1f ms' %
+          (len(good),len(hosts),h,avg))
+    return h
+
+def select_domain(ip, exclude=''):
+    hosts, mode = candidates(':' in ip,exclude)
     ctx = ssl.create_default_context()
     ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_3
     ctx.set_alpn_protocols(['h2'])
@@ -249,15 +303,7 @@ def select_domain(ip, country):
                         return round(1000*(time.monotonic()-t),1), h
         except (OSError, ValueError, StopIteration):
             pass
-    with futures.ThreadPoolExecutor(max_workers=4) as pool:
-        good = sorted(filter(None, pool.map(sample, hosts)))
-        for ms, h in good[:3]:
-            again = sample(h)
-            if again:
-                print('   TLS 1.3 + h2 通过 %d/%d，选用 %s，握手 %.1f ms' %
-                      (len(good),len(hosts),h,(ms+again[0])/2))
-                return h, mode
-    raise RuntimeError('没有合格的 HTTPS 站点。可设置 SUI_DOMAINS 后重试，尚未安装面板。')
+    return fastest(hosts,sample), mode
 
 def free_port(p, ipv6=False):
     try:
@@ -271,14 +317,14 @@ def prepare():
     step('检查端口和出口 IP')
     check(all(free_port(p) for p in (2095,2096)), '默认端口 2095 或 2096 已占用。')
     ip, country = locate()
-    country, tag = node_location(ip, country)
+    _, tag = node_location(ip, country)
     ports = [int(ENV('SUI_PORT'))] if ENV('SUI_PORT') else [443,8443,2053,2083]
     port = next((p for p in ports if 1<=p<=65535 and p not in (2095,2096)
                  and free_port(p, ':' in ip)),None)
     check(port, '无可用节点端口，请指定空闲的 SUI_PORT。')
     print('   服务器 %s  节点名称 %s  TCP %d' % (ip,tag,port))
     step('选择 REALITY 握手域名')
-    domain, mode = select_domain(ip,country)
+    domain, mode = select_domain(ip)
     s = dict(version=VERSION, ip=ip, port=port, domain=domain, mode=mode,
              tag=tag, tls_name='VLESS-Reality-'+secrets.token_hex(3), name='u'+secrets.token_hex(12),
              uuid=str(uuid.uuid4()), sid=secrets.token_hex(8))
@@ -340,6 +386,46 @@ class Panel:
         check(len(items)==1,kind+' 回读失败或名称重复。')
         return items[0]
 
+def tls_data(s,h):
+    reality = dict(enabled=True, handshake=dict(server=h,server_port=443),
+                   private_key=s['private'],short_id=[s['sid']])
+    server = dict(enabled=True,server_name=h,reality=reality)
+    client = dict(utls=dict(enabled=True,fingerprint='chrome'),reality=dict(public_key=s['pub']))
+    return dict(name=s.get('tls_name',s['tag']),server=server,client=client)
+
+def refresh_domain(panel,s):
+    api = panel.api
+    name = s.get('tls_name',s['tag'])
+    def current():
+        rows = [t for t in api('tls')['tls'] or [] if t['name']==name]
+        check(len(rows)<=1,'TLS 配置重名，未修改。')
+        return rows[0] if rows else None
+    row = current()
+    check(row or not s.get('completed'),'找不到原 TLS 配置，未修改。')
+    if row:
+        users = [x['tag'] for x in api('inbounds')['inbounds'] or [] if x['tls_id']==row['id']]
+        shared = any(x.get('tls_id')==row['id'] for x in api('services')['services'] or [])
+        check(not shared and (users==[s['tag']] or (not users and not s.get('completed'))),
+              '该 TLS 配置正在被其他入站或服务使用，已停止。')
+        old = dict(tls_data(s,s['domain']),id=row['id'])
+        check(row==old or ('pending' in s and row==dict(tls_data(s,s['pending'][0]),id=row['id'])),
+              '原 TLS 配置已手动修改，已停止。')
+    # 在写 API 前保存意图，断线后可以通过回读判断更新是否生效。
+    if 'pending' not in s:
+        s['pending'] = list(select_domain(s['ip'],s['domain']))
+        commit(s)
+    new,mode = s['pending']
+    check(new in REVIEWED,'新域名不符合名称规则。')
+    if row:
+        updated = dict(tls_data(s,new),id=row['id'])
+        if row!=updated:
+            api('save',dict(object='tls',action='edit',data=json.dumps(updated)))
+            check(current()==updated,'新域名回读失败，重新运行可核对实际配置。')
+    s.update(domain=new,mode=mode)
+    del s['pending']
+    commit(s)
+    print('   已更换握手域名，请重新导入最新链接。')
+
 def configure(panel,s,listen):
     api = panel.api
     panel.verify_only = s.get('completed',False)
@@ -350,12 +436,10 @@ def configure(panel,s,listen):
         check(all(re.fullmatch('[A-Za-z0-9_-]{43}',v) for v in (s['private'],s['pub'])), '密钥生成失败。')
         commit(s)
     h, port, ip = s['domain'],s['port'],s['ip']
-    reality = dict(enabled=True, handshake=dict(server=h,server_port=443),
-                   private_key=s['private'],short_id=[s['sid']])
-    server = dict(enabled=True,server_name=h,reality=reality)
-    client = dict(utls=dict(enabled=True,fingerprint='chrome'),reality=dict(public_key=s['pub']))
-    tls = panel.ensure('tls',dict(name=s.get('tls_name',s['tag']),server=server,client=client))
-    check(tls['server']==server and tls['client']==client,'TLS 配置已改变，停止以保护已有设置。')
+    wanted = tls_data(s,h)
+    server = wanted['server']
+    tls = panel.ensure('tls',wanted)
+    check(tls['server']==server and tls['client']==wanted['client'],'TLS 配置已改变，停止以保护已有设置。')
     step('创建 VLESS 用户和 TCP 入站，绑定 Vision')
     user = dict(name=s['name'],uuid=s['uuid'],flow=FLOW)
     c = panel.ensure('clients',dict(name=s['name'],enable=True,config={'vless':user},inbounds=[],links=[]))
@@ -417,8 +501,82 @@ def wait_port(port):
         time.sleep(0.5)
     raise RuntimeError('S-UI 未监听 TCP '+str(port)+'，请检查 '+SERVICE_HINT+'。')
 
+def uninstall():
+    import shutil, sqlite3, tempfile
+    step('核对本脚本的安装记录、服务和数据库')
+    app = BINARY.parent
+    db = app/'db'/'s-ui.db'
+    unit = Path('/etc/init.d/s-ui' if OPENRC else '/etc/systemd/system/s-ui.service')
+    menu = Path('/usr/bin/s-ui')
+    for path in (BASE,STATE,app,BINARY,app/'db',db,unit,menu,BASE/'install.sh'):
+        check(not path.is_symlink() and path.resolve()==path,'路径已重定向，停止卸载：'+str(path))
+    check(STATE.is_file() and BINARY.is_file() and db.is_file() and unit.is_file(),
+          '缺少安装记录、程序、数据库或服务文件，未执行卸载。')
+    s = json.loads(STATE.read_text())
+    check(s.get('version')==VERSION and s.get('uuid') and s.get('name') and
+          hashlib.sha256((BASE/'install.sh').read_bytes()).hexdigest()==INSTALL_SHA and
+          str(BINARY) in unit.read_text(),'服务与本脚本的安装记录不匹配。')
+    with contextlib.closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as con:
+        row = con.execute('SELECT config FROM clients WHERE name=?',(s['name'],)).fetchone()
+        if s.get('completed'):
+            check(row and json.loads(row[0]).get('vless',{}).get('uuid')==s['uuid'],
+                  '数据库与本脚本创建的节点不匹配，已停止卸载。')
+        else:
+            check(s.get('username') and con.execute('SELECT 1 FROM users WHERE username=?',
+                  (s['username'],)).fetchone(),'无法核对安装中的面板身份。')
+    check(not app.is_mount() and not (app/'db').is_mount() and not BASE.is_mount(),
+          '安装路径为挂载点，停止自动卸载。')
+    backup = Path(tempfile.mkdtemp(prefix='sui-backup-'+time.strftime('%Y%m%d-%H%M%S-'),dir=str(BASE.parent)))
+    backup.chmod(0o700)
+    print('   备份目录：'+str(backup))
+    step('停止 S-UI 并取消开机启动')
+    def run(*args):
+        check(subprocess.run(args).returncode==0,'命令失败：'+' '.join(args))
+    if OPENRC:
+        if subprocess.run(STATUS,stdout=subprocess.DEVNULL).returncode==0:
+            run('rc-service','s-ui','stop')
+        if (Path('/etc/runlevels/default/s-ui').is_symlink() or Path('/etc/runlevels/default/s-ui').exists()):
+            run('rc-update','del','s-ui','default')
+    else:
+        run('systemctl','disable','--now','s-ui.service')
+    def running():
+        for exe in Path('/proc').glob('[0-9]*/exe'):
+            with contextlib.suppress(OSError):
+                if exe.samefile(BINARY):
+                    return True
+        return False
+    for _ in range(20):
+        if not running():
+            break
+        time.sleep(0.5)
+    check(not running(),'S-UI 进程未退出，未移动数据库。')
+    step('归档面板数据、登录信息和安装记录')
+    def archive(path,filename):
+        shutil.move(str(path),str(backup/filename))
+    # 保留数据库和自定义文件，仅移除官方可执行文件。
+    archive(unit,'openrc-s-ui' if OPENRC else 's-ui.service')
+    if not OPENRC:
+        run('systemctl','daemon-reload')
+    if menu.is_file() and (app/'s-ui.sh').is_file() and menu.read_bytes()==(app/'s-ui.sh').read_bytes():
+        archive(menu,'s-ui-menu.sh')
+    if OPENRC:
+        log = Path('/var/log/s-ui.log')
+        if not log.is_symlink() and log.is_file():
+            archive(log,'s-ui.log')
+    if s.get('username') and s.get('password'):
+        for md in (ADMIN_MD,ADMIN_MD.with_name('sui-admin-auto.md')):
+            if not md.is_symlink() and md.is_file() and md.stat().st_size<4096 and md.read_bytes()==admin_markdown(s):
+                archive(md,md.name)
+    archive(app,'panel')
+    archive(BASE,'installer')
+    (backup/'panel'/'sui').unlink()
+    print('S-UI 已卸载。数据库和凭据备份在 '+str(backup)+'（仅 root 可访问）。')
+
 def main():
     check(sys.version_info >= (3,8), '需要 Python 3.8 或更新版本。')
+    if ACTION=='uninstall':
+        return uninstall()
+    check(ACTION=='install' or STATE.exists(),'没有可供更新的节点。')
     if STATE.exists():
         s = json.loads(STATE.read_text())
         check(s['version']==VERSION and BINARY.is_file(), '上次安装未完成，请检查 /root/.sui-auto/ 和服务状态。')
@@ -437,6 +595,9 @@ def main():
     try:
         step('保存已验证的面板登录信息')
         save_admin_md(s)
+        if ACTION=='refresh' or 'pending' in s or s['domain'] not in REVIEWED:
+            step('重新筛选握手域名并更新原节点')
+            refresh_domain(panel,s)
         link = configure(panel,s,'::' if ':' in s['ip'] else '0.0.0.0')
         wait_port(s['port'])
     finally:
