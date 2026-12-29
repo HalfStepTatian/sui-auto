@@ -460,10 +460,15 @@ PAGE_LIMIT = 512*1024
 def decode_page(data,encoding,charset):
     if encoding=='gzip':
         try:
-            decoder = zlib.decompressobj(16+zlib.MAX_WBITS)
-            data = decoder.decompress(data,PAGE_LIMIT+1)
-            if len(data)>PAGE_LIMIT or not decoder.eof or decoder.unused_data:
-                raise ValueError('gzip 首页过大或不完整')
+            # 拼接成员共享输出上限。达到上限即解析前缀，不能传 max_length=0。
+            page = bytearray()
+            while data and len(page)<PAGE_LIMIT:
+                decoder = zlib.decompressobj(16+zlib.MAX_WBITS)
+                page.extend(decoder.decompress(data,PAGE_LIMIT-len(page)))
+                data = decoder.unused_data
+            if not page:
+                raise ValueError('gzip 首页未解出有效数据')
+            data = bytes(page)
         except zlib.error as exc:
             raise ValueError('gzip 数据损坏') from exc
     meta = re.search(br"""<meta\b[^>]{0,512}?\bcharset\s*=\s*["']?\s*([a-zA-Z0-9_.-]{1,40})""",data[:4096],re.I)
@@ -480,7 +485,7 @@ def decode_page(data,encoding,charset):
                 continue
     return data.decode('utf-8','replace')
 
-def read_homepage(host,addr,ctx,path):
+def read_homepage(host,addr,ctx,path,redirect_only=False):
     # 仅允许主域名一次跳到同站通用子域的根路径，最终首页必须直接返回 200。
     with socket.create_connection((addr,443),timeout=4) as sock:
         with ctx.wrap_socket(sock,server_hostname=host) as tls:
@@ -491,6 +496,8 @@ def read_homepage(host,addr,ctx,path):
                 response.begin()
                 if response.status in (301,302,303,307,308):
                     return None,response.getheader('Location')
+                if redirect_only:
+                    return None,None
                 encoding = response.getheader('Content-Encoding','identity').strip().lower()
                 if (response.status!=200 or response.headers.get_content_type()!='text/html' or
                         encoding not in ('identity','gzip') or
@@ -615,7 +622,7 @@ def select_domain(ip,exclude='',country='',state=None):
 
     # 同一域名串行探测。失败后轮换地址，成功则后续复测优先用同一地址。
     cursor = {}
-    def sample(h,errors=None):
+    def sample(h,errors=None,redirect_addrs=None):
         try:
             addresses = resolve(h)
         except (OSError,ValueError) as exc:
@@ -634,8 +641,13 @@ def select_domain(ip,exclude='',country='',state=None):
                         with ctx.wrap_socket(conn,server_hostname=h) as tls:
                             if tls.selected_alpn_protocol()=='h2':
                                 return round(1000*(time.monotonic()-t),1),h,dest
+                            if redirect_addrs is not None:
+                                redirect_addrs.append(dest)
                             raise ValueError('ALPN 未协商到 HTTP/2 (h2)')
                 except (OSError,ValueError) as exc:
+                    if (redirect_addrs is not None and isinstance(exc,ssl.SSLError)
+                            and not isinstance(exc,ssl.SSLCertVerificationError)):
+                        redirect_addrs.append(dest)
                     cursor[h] = (index+1)%len(addresses)
                     reasons.append(probe_reason(stage,exc))
             reason = ' / '.join(dict.fromkeys(reasons))
@@ -667,10 +679,16 @@ def select_domain(ip,exclude='',country='',state=None):
             for hop in range(2):
                 if listed(h):
                     return None
-                first = sample(h)
-                if not first:
+                redirect_addrs = []
+                first = sample(h,redirect_addrs=redirect_addrs if hop==0 else None)
+                if first:
+                    page,location = read_homepage(h,first[2],webctx,path)
+                elif hop==0 and redirect_addrs:
+                    # 裸域不支持 TLS 1.3 或 h2 时，仅检查一次 HTTPS 跳转头，不读正文。
+                    _,location = read_homepage(h,redirect_addrs[0],webctx,path,redirect_only=True)
+                    page = None
+                else:
                     return None
-                page,location = read_homepage(h,first[2],webctx,path)
                 if page:
                     category,title = page
                     return ORDER.index(category),first[0],h,title,path
