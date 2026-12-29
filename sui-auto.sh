@@ -151,9 +151,17 @@ def save_admin_md(s):
             old = path.read_bytes()
             if old == legacy:
                 import tempfile
-                with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as f:
-                    f.write(payload)
-                os.replace(f.name,path)
+                tmp_name = None
+                try:
+                    with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as f:
+                        tmp_name = f.name
+                        f.write(payload)
+                    os.replace(tmp_name,path)
+                    tmp_name = None
+                finally:
+                    if tmp_name:
+                        with contextlib.suppress(OSError):
+                            os.unlink(tmp_name)
             elif old != payload:
                 continue
             path.chmod(0o600)
@@ -707,22 +715,44 @@ def select_domain(ip,exclude='',country='',state=None):
     print('   '+mode)
     return h,mode
 
-def free_port(p, ipv6=False):
+def has_ipv6():
     try:
-        with socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET) as sock:
-            sock.bind(('::' if ipv6 else '0.0.0.0',p))
+        with socket.socket(socket.AF_INET6) as sock:
+            sock.bind(('::',0))
         return True
     except OSError:
         return False
+
+def free_port(p, ipv6=None):
+    families = ([socket.AF_INET6] if ipv6 is True else
+                [socket.AF_INET] if ipv6 is False else
+                ([socket.AF_INET, socket.AF_INET6] if has_ipv6() else [socket.AF_INET]))
+    for family in families:
+        try:
+            with socket.socket(family) as sock:
+                if family == socket.AF_INET6:
+                    with contextlib.suppress(OSError):
+                        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                    sock.bind(('::',p))
+                else:
+                    sock.bind(('0.0.0.0',p))
+        except OSError:
+            return False
+    return True
 
 def prepare():
     step('检查端口和出口 IP')
     check(all(free_port(p) for p in (2095,2096)), '默认端口 2095 或 2096 已占用。')
     ip, country = locate()
     country, tag = node_location(ip, country)
-    ports = [int(ENV('SUI_PORT'))] if ENV('SUI_PORT') else [443,8443,2053,2083]
-    port = next((p for p in ports if 1<=p<=65535 and p not in (2095,2096)
-                 and free_port(p, ':' in ip)),None)
+    raw_port = ENV('SUI_PORT','').strip()
+    if raw_port:
+        check(raw_port.isdecimal() and 1<=int(raw_port)<=65535 and int(raw_port) not in (2095,2096),
+              'SUI_PORT 必须为 1–65535 的整数，且不能使用 2095 或 2096。')
+        ports = [int(raw_port)]
+    else:
+        ports = [443,8443,2053,2083]
+    port = next((p for p in ports if free_port(p, True if ':' in ip else None)),None)
     check(port, '无可用节点端口，请指定空闲的 SUI_PORT。')
     print('   服务器 %s  节点名称 %s  TCP %d' % (ip,tag,port))
     step('选择 REALITY 握手域名')
@@ -741,10 +771,10 @@ def prepare():
         # 私有目录和日志保持 0700/0600，系统软件包使用常规 umask。
         proc = subprocess.run(['bash','-c','umask 022; exec bash "$@"','sui',str(installer),VERSION],
                               input=b'n\n', stdout=log, stderr=subprocess.STDOUT)
-    if not BINARY.exists():
+    if proc.returncode != 0 or not BINARY.exists():
         LOG.replace(BASE/'failed.log')
         STATE.unlink()
-        raise RuntimeError('安装失败，查看 /root/.sui-auto/failed.log 后重试。')
+        raise RuntimeError('安装失败（退出码 '+str(proc.returncode)+'），查看 /root/.sui-auto/failed.log 后重试。')
     return s
 
 def credentials(s):
@@ -769,8 +799,13 @@ class Panel:
         data = url.urlencode(fields).encode() if fields is not None else None
         req = web.Request(PANEL+'/app/api/'+path, data=data,
                           headers={'X-Requested-With':'XMLHttpRequest','Origin':PANEL})
-        with self.http.open(req,timeout=18) as r:
-            body = json.load(r)
+        try:
+            with self.http.open(req,timeout=18) as r:
+                body = json.load(r)
+        except web.HTTPError as exc:
+            raise RuntimeError('S-UI 接口 '+path+' 返回 HTTP '+str(exc.code)+'，请检查 '+SERVICE_HINT+'。') from exc
+        except (web.URLError, TimeoutError, socket.timeout, OSError, ValueError) as exc:
+            raise RuntimeError('无法连接或解析 S-UI 本机接口 '+path+'，请检查 '+SERVICE_HINT+'。') from exc
         if path == 'singbox-config':
             return body
         check(body.get('success') is True, 'S-UI 接口 '+path+' 返回失败，请检查 '+SERVICE_HINT+'。')
@@ -880,7 +915,7 @@ def configure(panel,s):
         return api('clients?id='+str(c['id']))['clients'][0]
     check(c['enable'] and detail()['config']['vless']==user, '用户配置已更改。')
     # 与 S-UI v1.7.1 新建入站表单一致。已有入站只读，沿用面板中的监听地址。
-    inbound = dict(type='vless',enable=True,tag=s['tag'],listen='::',listen_port=port,
+    inbound = dict(type='vless',enable=True,tag=s['tag'],listen='::' if has_ipv6() else '0.0.0.0',listen_port=port,
                    tls_id=tls['id'],addrs=[dict(server=ip,server_port=port,remark='')],out_json={})
     row = panel.ensure('inbounds',inbound,str(c['id']))
     step('核对面板分享链接与 sing-box 配置')
@@ -1068,7 +1103,9 @@ def main():
 if __name__=='__main__':
     try:
         import fcntl
-        with (BASE/'lock').open('a') as lock:
+        lock_path = Path('/run/sui-auto.lock') if Path('/run').is_dir() else Path('/tmp/sui-auto.lock')
+        check(not lock_path.is_symlink(),'锁文件路径异常。')
+        with lock_path.open('a') as lock:
             try:
                 fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
