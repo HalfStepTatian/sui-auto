@@ -71,6 +71,7 @@ elif ! command -v python3 >/dev/null || ! command -v curl >/dev/null || [[ ! -s 
 fi
 exec python3 -I -u - <<'PY'
 import concurrent.futures as futures
+import csv, io, zlib
 import contextlib, hashlib, http.cookiejar, ipaddress, json, os, re, secrets
 import socket, ssl, subprocess, sys, time, urllib.parse as url, urllib.request as web
 import http.client, html.parser, unicodedata
@@ -233,7 +234,7 @@ def node_location(ip, country):
 # NetAPI 区域排名 https://netapi.com/ (CC BY 4.0)，按地区截取前 20 并筛选。
 # 仅使用无地区后缀的常见通用域名。主站和同站跳转共享一个地区排名。
 ROOT_RE = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:com|org|net|store|games?|shop|online|app|tech|global|info|xyz|media|news|cloud|digital|world|live|video)')
-REGIONAL = re.compile(r'hongkong|taiwan|china|japan|tokyo|singapore|korea|london|america|australia|canada|europe|germany|france|malaysia|brazil|india|russia|thailand|vietnam|indonesia|newyork|shanghai|beijing|macau|macao|asia|(?:^|-)(?:[a-z]{2}|usa|uk|nyc|hkg|aus|eng|emea|apac)(?:-|$)|^(?:hk|tw|jp|sg|kr|cn|nyc)(?=[a-z0-9])')
+REGIONAL = re.compile(r'hongkong|taiwan|china|japan|tokyo|singapore|korea|london|america|australia|canada|europe|germany|france|malaysia|brazil|india|russia|thailand|vietnam|indonesia|newyork|shanghai|beijing|macau|macao|asia|(?:^|-)(?:hk|tw|jp|sg|kr|cn|us|de|fr|gb|in|au|ca|br|ru|th|vn|id|mo|eu|usa|uk|nyc|hkg|aus|eng|emea|apac)(?:-|$)|^(?:hk|tw|jp|sg|kr|cn|nyc)(?=[0-9])')
 UNSUITABLE = re.compile(r'apple|icloud|itunes|macintosh|^me$|^mac$|iphone|ipad|intel|samsung|porn|xxx|xhamster|xvideos|xnxx|hentai|onlyfans|casino|betting|gambl|paypal|bank|crypto|wallet|^xn--')
 def root_of(host):
     return '.'.join(host.split('.')[-2:])
@@ -250,12 +251,18 @@ def ranked_sites(country):
     address = 'https://netapi.com/top-websites/'+country.lower()+'/download/'
     print('   地区综合前 20 名 · '+country+' · NetAPI https://netapi.com/ (CC BY 4.0)')
     try:
-        lines = fetch(address,262144,18).decode('utf-8-sig').splitlines()
-        if lines[0]!='NetAPI_Rank_'+country+',Domain' or len(lines)<21:
+        data = fetch(address,262144,18).decode('utf-8-sig')
+        rows = (row for row in csv.reader(io.StringIO(data),skipinitialspace=True,strict=True)
+                if any(field.strip() for field in row))
+        header = [field.strip().lower() for field in next(rows)]
+        rank_col = header.index('netapi_rank_'+country.lower())
+        host_col = header.index('domain')
+        if header.count(header[rank_col])!=1 or header.count('domain')!=1:
             raise ValueError()
         ranks = {}
-        for i,line in enumerate(lines[1:21],1):
-            n,h = line.lower().split(',')
+        for i in range(1,21):
+            row = next(rows)
+            n,h = row[rank_col].strip(),row[host_col].strip().lower()
             if n!=str(i) or h in ranks or not re.fullmatch(r'[a-z0-9.-]{3,253}',h):
                 raise ValueError()
             ranks[h] = i
@@ -271,8 +278,8 @@ OTHER_HINT = re.compile(r'shop|store|mall|market|auto|motor|cars?|amazon|ebay|et
 def blocked_domains():
     address = 'https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/gfw.txt'
     try:
-        data = fetch(address,2097152,18).decode('ascii').lower().splitlines()
-        entries = frozenset(line.strip() for line in data if line.strip())
+        data = fetch(address,2097152,18).decode('utf-8-sig').lower().splitlines()
+        entries = frozenset(line.strip() for line in data if line.strip() and not line.lstrip().startswith(('#','!','//')))
         if (len(entries)<2000 or not {'google.com','youtube.com','facebook.com'}<=entries
                 or not all(re.fullmatch(r'[a-z0-9-]+(?:\.[a-z0-9-]+)*',h) and len(h)<=253 for h in entries)):
             raise ValueError()
@@ -323,6 +330,17 @@ class Homepage(html.parser.HTMLParser):
                 self.primary_urls.append(a.get('content') or '')
         if tag=='title' and not self.in_body:
             self.in_title = True
+        # 畸形页面中的未闭合图形或嵌入块不能吞掉后续主内容。
+        if tag in ('body','main','article','h1'):
+            while self.skip and self.skip[-1] in ('svg','iframe','canvas'):
+                self.skip.pop()
+        # HTML 允许省略 head 结束标签和 body 开始标签。
+        if not self.in_body and tag not in ('html','head','base','link','meta','title','style',
+                                            'script','noscript','template','svg','iframe','canvas'):
+            if self.skip==['head']:
+                self.skip.pop()
+            if not self.skip:
+                self.in_body = True
         if tag in self.ignored:
             self.skip.append(tag)
         if tag=='body':
@@ -346,8 +364,10 @@ class Homepage(html.parser.HTMLParser):
             self.action = None
         if tag=='body':
             self.in_body = False
-        if self.skip and tag==self.skip[-1]:
-            self.skip.pop()
+        if tag in self.ignored and tag in self.skip:
+            while self.skip:
+                if self.skip.pop()==tag:
+                    break
 
     def handle_data(self,data):
         if self.skip and self.skip[-1]=='script':
@@ -371,15 +391,28 @@ BAD_TITLE = (r'index of|directory listing|parent directory|apache2? (?:test|defa
              r'parking page|parked domain|sign in|log in|login|验证码|人机验证|拒绝访问|域名出售|目录索引|'
              r'\b(?:401|403|404|429|500|502|503)\b')
 
+# 仅做静态筛查，不执行 JS。忽略注释、字符串和明确的用户点击处理器。
+JS_PART = re.compile(r"""//[^\r\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`""")
+CLICK = re.compile(r"""(?:\bonclick\s*=|\baddEventListener\s*\(\s*['"]click['"]\s*,)\s*(?:function\s*\w*\s*\([^()]*\)|(?:\([^()]*\)|\w+)\s*=>)\s*(?:\{[^{}]*\}|(?:window\.)?location\.(?:assign|replace)\([^()]*\)|(?:window\.)?location(?:\.href)?\s*=(?!=)[^;,\n}]+)""",re.I)
+def auto_navigation(js):
+    def mask(m):
+        token = m.group()
+        if token.startswith('/'):
+            return ' '
+        return token if token[1:-1]=='click' else '""'
+    code = JS_PART.sub(mask,js)
+    if re.search(r'(?:geo|country|locale|region)[_-]?redirect|redirect[_-]?(?:byip|country|locale|region)',code,re.I):
+        return True
+    code = CLICK.sub(' ',code)
+    return bool(re.search(r'\blocation\s*(?:\.\s*(?:href|pathname)\s*)?=(?!=)|'
+                          r'\blocation\s*\.\s*(?:assign|replace)\s*\(',code,re.I))
+
 def classify(html,host=''):
     parsed = Homepage()
     parsed.feed(html)
-    # 不执行页面脚本。保守排除内联导航和指向地区页的主链接。
-    for js in parsed.scripts:
-        if re.search(r'\blocation\s*(?:\.\s*(?:href|pathname)\s*)?=(?!=)|'
-                     r'\blocation\s*\.\s*(?:assign|replace)\s*\(|'
-                     r'(?:geo|country|locale|region)[_-]?redirect|redirect[_-]?(?:byip|country|locale|region)',js,re.I):
-            return None
+    parsed.close()
+    if any(auto_navigation(js) for js in parsed.scripts):
+        return None
     if host:
         for link in parsed.primary_urls:
             target = url.urlsplit(url.urljoin('https://'+host+'/',link))
@@ -423,33 +456,58 @@ def redirect_target(base,host,path,location):
         return None
     return u.hostname,'/'
 
+PAGE_LIMIT = 512*1024
+def decode_page(data,encoding,charset):
+    if encoding=='gzip':
+        try:
+            decoder = zlib.decompressobj(16+zlib.MAX_WBITS)
+            data = decoder.decompress(data,PAGE_LIMIT+1)
+            if len(data)>PAGE_LIMIT or not decoder.eof or decoder.unused_data:
+                raise ValueError('gzip 首页过大或不完整')
+        except zlib.error as exc:
+            raise ValueError('gzip 数据损坏') from exc
+    meta = re.search(br"""<meta\b[^>]{0,512}?\bcharset\s*=\s*["']?\s*([a-zA-Z0-9_.-]{1,40})""",data[:4096],re.I)
+    # 只使用网页文本编码，避免按外部输入加载任意转换器。
+    for name in ('utf-8-sig' if data.startswith(b'\xef\xbb\xbf') else '',charset,
+                 meta.group(1).decode('ascii') if meta else '', 'utf-8'):
+        name = (name or '').strip().lower().replace('_','-')
+        name = {'gb2312':'gb18030','gbk':'gb18030','shift-jis':'cp932','sjis':'cp932',
+                'windows-31j':'cp932','iso-8859-1':'cp1252'}.get(name,name)
+        if re.fullmatch(r'utf-?8(?:-sig)?|gb18030|big5(?:hkscs)?|cp932|euc-jp|euc-kr|iso-2022-jp|(?:windows-|cp)125[0-8]|iso-8859-[0-9]{1,2}',name):
+            try:
+                return data.decode(name,'replace')
+            except LookupError:
+                continue
+    return data.decode('utf-8','replace')
+
 def read_homepage(host,addr,ctx,path):
     # 仅允许主域名一次跳到同站通用子域的根路径，最终首页必须直接返回 200。
     with socket.create_connection((addr,443),timeout=4) as sock:
         with ctx.wrap_socket(sock,server_hostname=host) as tls:
             tls.sendall(('GET '+path+' HTTP/1.1\r\nHost: '+host+'\r\nAccept: text/html\r\n'
-                         'Accept-Encoding: identity\r\nUser-Agent: sui-auto/1.0 (homepage check)\r\n'
+                         'Accept-Encoding: gzip, identity\r\nUser-Agent: sui-auto/1.0 (homepage check)\r\n'
                          'Connection: close\r\n\r\n').encode('ascii'))
             with http.client.HTTPResponse(tls) as response:
                 response.begin()
                 if response.status in (301,302,303,307,308):
                     return None,response.getheader('Location')
+                encoding = response.getheader('Content-Encoding','identity').strip().lower()
                 if (response.status!=200 or response.headers.get_content_type()!='text/html' or
-                        response.getheader('Content-Encoding','identity').lower()!='identity' or
+                        encoding not in ('identity','gzip') or
                         response.getheader('Refresh') is not None):
                     return None,None
                 data = bytearray()
                 deadline = time.monotonic()+5
-                while len(data)<512*1024:
+                while len(data)<PAGE_LIMIT:
                     remaining = deadline-time.monotonic()
                     if remaining<=0:
                         break
                     tls.settimeout(remaining)
-                    chunk = response.read1(min(32768,512*1024-len(data)))
+                    chunk = response.read1(min(32768,PAGE_LIMIT-len(data)))
                     if not chunk:
                         break
                     data.extend(chunk)
-                return classify(data.decode('utf-8','replace'),host),None
+                return classify(decode_page(bytes(data),encoding,response.headers.get_content_charset()),host),None
 
 def fastest(hosts,visit,sample):
     with futures.ThreadPoolExecutor(max_workers=4) as pool:
@@ -494,16 +552,17 @@ def preferred_domain(sample,exclude):
                 times.append(result[0])
         return host,times,errors
     ranked = []
+    hosts = [h for h in PREFERRED if root_of(h)!=root_of(exclude)]
+    if len(hosts)!=len(PREFERRED):
+        print('   跳过当前主域名 '+root_of(exclude))
     with futures.ThreadPoolExecutor(max_workers=2) as pool:
-        for host,times,errors in pool.map(measure,PREFERRED):
-            skipped = root_of(host)==root_of(exclude)
+        for host,times,errors in pool.map(measure,hosts):
             msg = '   %s  %d/3 次握手成功' % (host,len(times))
             if times:
                 mean = sum(times)/len(times)
                 msg += '，平均 %.1f ms' % mean
-                if not skipped:
-                    ranked.append((mean,-len(times),host))
-            print(msg+('（当前域名，跳过）' if skipped else ''))
+                ranked.append((mean,-len(times),host))
+            print(msg)
             for reason in dict.fromkeys(errors):
                 print('      失败 %d 次：%s' % (errors.count(reason),reason))
     if ranked:
@@ -527,76 +586,95 @@ def probe_reason(stage,exc):
         return str(exc)
     return stage+'失败：'+(exc.strerror or str(exc))
 
-def select_domain(ip,exclude='',country=''):
+def select_domain(ip,exclude='',country='',state=None):
     ctx = ssl.create_default_context()
     ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_3
     ctx.set_alpn_protocols(['h2'])
     webctx = ssl.create_default_context()
     webctx.minimum_version = ssl.TLSVersion.TLSv1_2
     webctx.set_alpn_protocols(['http/1.1'])
+    own = ipaddress.ip_address(ip)
+    @functools.lru_cache(maxsize=64)
     def resolve(h):
-        addrs = socket.getaddrinfo(h,443,type=socket.SOCK_STREAM)
-        if not addrs:
+        records = socket.getaddrinfo(h,443,type=socket.SOCK_STREAM)
+        if not records:
             raise ValueError('DNS 未返回地址')
-        if any(not public(a[4][0]) for a in addrs):
-            raise ValueError('DNS 返回非公网地址，已跳过')
-        if any(a[4][0]==ip for a in addrs):
-            raise ValueError('DNS 指向 VPS 自身，已跳过')
-        for a in addrs:
-            if (':' in a[4][0]) == (':' in ip):
-                return a[4][0]
-        raise ValueError('DNS 未返回与 VPS 匹配的 '+('IPv6' if ':' in ip else 'IPv4')+' 地址')
-    def sample(h,dest=None,errors=None):
-        stage = 'DNS 解析'
+        families = {4:[],6:[]}
+        for record in records:
+            raw = record[4][0]
+            addr = ipaddress.ip_address(raw)
+            if not public(raw):
+                raise ValueError('DNS 返回非公网地址，已跳过')
+            if addr==own or getattr(addr,'ipv4_mapped',None)==own or getattr(own,'ipv4_mapped',None)==addr:
+                raise ValueError('DNS 指向 VPS 自身，已跳过')
+            if str(addr) not in families[addr.version]:
+                families[addr.version].append(str(addr))
+        same,other = families[own.version],families[6 if own.version==4 else 4]
+        # 优先同族前两个地址，保留一次跨族尝试。
+        return (same[:2]+other[:1]+same[2:]+other[1:])[:3]
+
+    # 同一域名串行探测。失败后轮换地址，成功则后续复测优先用同一地址。
+    cursor = {}
+    def sample(h,errors=None):
         try:
-            dest = dest or resolve(h)
-            stage = 'TCP 443 连接'
-            t = time.monotonic()
-            with socket.create_connection((dest,443),timeout=3) as conn:
-                stage = 'TLS 1.3 握手'
-                with ctx.wrap_socket(conn,server_hostname=h) as tls:
-                    if tls.selected_alpn_protocol() == 'h2':
-                        return round(1000*(time.monotonic()-t),1),h,dest
-                    raise ValueError('ALPN 未协商到 HTTP/2 (h2)')
+            addresses = resolve(h)
         except (OSError,ValueError) as exc:
-            reason = probe_reason(stage,exc)
-            if errors is not None:
-                errors.append(reason)
-            else:
-                print('   '+h+' 测速失败：'+reason)
-    print('   并行测试内置域名，每站 3 次 TCP + TLS 握手')
+            reason = probe_reason('DNS 解析',exc)
+        else:
+            # 内置站点共三轮，每轮一次；榜单候选单轮最多尝试三个地址。
+            reasons = []
+            for _ in range(1 if errors is not None else len(addresses)):
+                index = cursor.get(h,0)
+                dest = addresses[index]
+                stage = 'TCP 443 连接'
+                try:
+                    t = time.monotonic()
+                    with socket.create_connection((dest,443),timeout=3) as conn:
+                        stage = 'TLS 1.3 握手'
+                        with ctx.wrap_socket(conn,server_hostname=h) as tls:
+                            if tls.selected_alpn_protocol()=='h2':
+                                return round(1000*(time.monotonic()-t),1),h,dest
+                            raise ValueError('ALPN 未协商到 HTTP/2 (h2)')
+                except (OSError,ValueError) as exc:
+                    cursor[h] = (index+1)%len(addresses)
+                    reasons.append(probe_reason(stage,exc))
+            reason = ' / '.join(dict.fromkeys(reasons))
+        if errors is not None:
+            errors.append(reason)
+        else:
+            print('   '+h+' 测速失败：'+reason)
+    print('   测试可选内置域名，每站 3 次 TCP + TLS 握手')
     preferred = preferred_domain(sample,exclude)
     if preferred:
         print('   已选择 '+preferred[0])
         return preferred
     print('   没有可选的内置域名，开始按地区榜单筛选。')
+    if not country and state is not None and state.get('ip')==ip:
+        country = state.get('country','')
     if not country:
         country,_ = node_location(ip,'')
         if not country:
             current,cc = locate()
-            if current==ip:
+            if ipaddress.ip_address(current)==own:
                 country = cc
     hosts,ranks = candidates(country,exclude)
+    if state is not None and state.get('ip')==ip:
+        state['country'] = country
     def visit(base):
         h,path = base,'/'
-        seen = set()
-        stage = '首页检查'
+        stage = 'HTTPS 首页请求'
         try:
-            for _ in range(3):
-                if (h,path) in seen or listed(h):
+            for hop in range(2):
+                if listed(h):
                     return None
-                seen.add((h,path))
-                stage = 'DNS 解析'
-                addr = resolve(h)
-                stage = 'HTTPS 首页请求'
-                page,location = read_homepage(h,addr,webctx,path)
+                first = sample(h)
+                if not first:
+                    return None
+                page,location = read_homepage(h,first[2],webctx,path)
                 if page:
-                    first = sample(h,addr)
-                    if not first:
-                        return None
                     category,title = page
                     return ORDER.index(category),first[0],h,title,path
-                target = redirect_target(base,h,path,location) if location else None
+                target = redirect_target(base,h,path,location) if location and hop==0 else None
                 if not target:
                     return None
                 h,path = target
@@ -630,11 +708,11 @@ def prepare():
     check(port, '无可用节点端口，请指定空闲的 SUI_PORT。')
     print('   服务器 %s  节点名称 %s  TCP %d' % (ip,tag,port))
     step('选择 REALITY 握手域名')
-    domain, mode = select_domain(ip,'',country)
-    s = dict(version=VERSION, ip=ip, port=port, domain=domain, mode=mode, ranking=3,
+    s = dict(version=VERSION, ip=ip, country=country, port=port, ranking=3,
              fingerprint=secrets.choice(FINGERPRINTS),
              tag=tag, tls_name='VLESS-Reality-'+secrets.token_hex(3), name='u'+secrets.token_hex(12),
              uuid=str(uuid.uuid4()), sid=secrets.token_hex(8))
+    s['domain'],s['mode'] = select_domain(ip,'',country,state=s)
     step('校验官方安装脚本并采用默认设置安装 S-UI '+VERSION)
     code = fetch('https://raw.githubusercontent.com/alireza0/s-ui/'+VERSION+'/install.sh', 200000)
     check(hashlib.sha256(code).hexdigest() == INSTALL_SHA, '安装脚本 SHA-256 不匹配，已停止。')
@@ -744,7 +822,7 @@ def refresh_domain(panel,s):
         commit(s)
     # 在写 API 前保存意图，断线后可以通过回读判断更新是否生效。
     if 'pending' not in s:
-        s['pending'] = list(select_domain(s['ip'],s['domain'] if ACTION=='refresh' else ''))
+        s['pending'] = list(select_domain(s['ip'],s['domain'] if ACTION=='refresh' else '',state=s))
         s['pending_local'] = 3
         commit(s)
     new,mode = s['pending']
