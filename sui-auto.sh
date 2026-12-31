@@ -775,25 +775,13 @@ def latest_version():
         check(VERSION_RE.fullmatch(override), 'SUI_VERSION 格式必须为 vX.Y.Z（例如 v1.7.2）。')
         return override
     try:
-        cmd = ['curl', '-q', '-fsSI', '--proto', '=https', '--noproxy', '*',
-               '--connect-timeout', '6', '--max-time', '12',
-               'https://github.com/alireza0/s-ui/releases/latest']
-        headers = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=15).decode('latin-1', 'replace')
-        for line in headers.splitlines():
-            if line.lower().startswith('location:'):
-                m = re.search(r'/releases/tag/(v[0-9]+\.[0-9]+\.[0-9]+)\s*$', line)
-                if m:
-                    return m.group(1)
-    except (OSError, subprocess.SubprocessError):
-        pass
-    try:
         data = json.loads(fetch('https://api.github.com/repos/alireza0/s-ui/releases/latest', 65536, 12))
-        tag = data.get('tag_name', '')
-        if not data.get('draft') and not data.get('prerelease') and VERSION_RE.fullmatch(tag):
-            return tag
-    except Exception:
-        pass
-    raise RuntimeError('无法获取 S-UI 最新正式版本号，请稍后重试或通过 SUI_VERSION=vX.Y.Z 指定版本。')
+    except Exception as exc:
+        raise RuntimeError('无法获取 S-UI 最新正式版本号，请稍后重试。') from exc
+    tag = data.get('tag_name', '')
+    check(not data.get('draft') and not data.get('prerelease') and VERSION_RE.fullmatch(tag),
+          'S-UI 最新正式版本号格式异常。')
+    return tag
 
 def prepare():
     step('检查端口和出口 IP')
