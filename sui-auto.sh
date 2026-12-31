@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# S-UI 最新正式版 | Alpine + OpenRC / Debian / Ubuntu | bash sui-auto.sh
-# 可选：SUI_IP=公网IP SUI_PORT=8443 SUI_VERSION=v1.7.2 bash sui-auto.sh
+# S-UI 最新版 | Alpine + OpenRC / Debian / Ubuntu | bash sui-auto.sh
+# 可选：SUI_IP=公网IP SUI_PORT=8443 bash sui-auto.sh
 # bash sui-auto.sh --refresh-domain  重新筛选已安装节点的域名
 # bash sui-auto.sh --uninstall       永久删除整个面板及数据，不备份
 # 先读完整个命令块，防止管道传输中断后执行残缺脚本。
@@ -83,7 +83,7 @@ STATE, LOG, RESULT = (BASE / n for n in ('state.json', 'installer.log', 'result.
 ADMIN_MD = Path('/root/sui-admin.md')
 PANEL = 'http://127.0.0.1:2095'
 BINARY = Path('/usr/local/s-ui/sui')
-VERSION_RE = re.compile(r'v[0-9]+\.[0-9]+\.[0-9]+')
+INSTALL_URL = 'https://raw.githubusercontent.com/alireza0/s-ui/master/install.sh'
 LEGACY_INSTALL_SHA = 'dd006096233be273514f476fcc804b17c158d9133de5192f86a61c80415abcdb'
 FLOW = 'xtls-rprx-vision'
 ENV = os.environ.get
@@ -769,20 +769,6 @@ def free_port(p):
             return False
     return bool(families)
 
-def latest_version():
-    override = ENV('SUI_VERSION','').strip()
-    if override:
-        check(VERSION_RE.fullmatch(override), 'SUI_VERSION 格式必须为 vX.Y.Z（例如 v1.7.2）。')
-        return override
-    try:
-        data = json.loads(fetch('https://api.github.com/repos/alireza0/s-ui/releases/latest', 65536, 12))
-    except Exception as exc:
-        raise RuntimeError('无法获取 S-UI 最新正式版本号，请稍后重试。') from exc
-    tag = data.get('tag_name', '')
-    check(not data.get('draft') and not data.get('prerelease') and VERSION_RE.fullmatch(tag),
-          'S-UI 最新正式版本号格式异常。')
-    return tag
-
 def prepare():
     step('检查端口和出口 IP')
     check(all(free_port(p) for p in (2095,2096)), '默认端口 2095 或 2096 已占用。')
@@ -798,17 +784,14 @@ def prepare():
     port = next((p for p in ports if free_port(p)),None)
     check(port, '无可用节点端口，请指定空闲的 SUI_PORT。')
     print('   服务器 %s  节点名称 %s  TCP %d' % (ip,tag,port))
-    step('获取 S-UI 最新正式版本')
-    version = latest_version()
-    print('   目标版本 S-UI ' + version)
     step('选择 REALITY 握手域名')
-    s = dict(version=version, ip=ip, country=country, port=port, ranking=3,
+    s = dict(version='latest', ip=ip, country=country, port=port, ranking=3,
              fingerprint=secrets.choice(FINGERPRINTS),
              tag=tag, tls_name='VLESS-Reality-'+secrets.token_hex(3), name='u'+secrets.token_hex(12),
              uuid=str(uuid.uuid4()), sid=secrets.token_hex(8))
     s['domain'],s['mode'] = select_domain(ip,'',country,state=s)
-    step('下载官方安装脚本并采用默认设置安装 S-UI '+version)
-    code = fetch('https://raw.githubusercontent.com/alireza0/s-ui/'+version+'/install.sh', 200000)
+    step('下载官方安装脚本并采用默认设置安装最新版 S-UI')
+    code = fetch(INSTALL_URL, 200000)
     check(code.startswith(b'#!/') and b's-ui' in code, '官方安装脚本内容异常，已停止。')
     s['install_sha'] = hashlib.sha256(code).hexdigest()
     installer = BASE/'install.sh'
@@ -816,12 +799,20 @@ def prepare():
     commit(s)
     with LOG.open('xb') as log:
         # 私有目录和日志保持 0700/0600，系统软件包使用常规 umask。
-        proc = subprocess.run(['bash','-c','umask 022; exec bash "$@"','sui',str(installer),version],
+        proc = subprocess.run(['bash','-c','umask 022; exec bash "$@"','sui',str(installer)],
                               input=b'n\n', stdout=log, stderr=subprocess.STDOUT)
     if proc.returncode != 0 or not BINARY.exists():
         LOG.replace(BASE/'failed.log')
         STATE.unlink()
         raise RuntimeError('安装失败（退出码 '+str(proc.returncode)+'），查看 /root/.sui-auto/failed.log 后重试。')
+    try:
+        out = subprocess.check_output([str(BINARY), '-v'], stderr=subprocess.DEVNULL, text=True, timeout=5)
+        m = re.search(r'v?[0-9]+\.[0-9]+\.[0-9]+', out)
+        if m:
+            s['version'] = m.group(0) if m.group(0).startswith('v') else 'v'+m.group(0)
+            commit(s)
+    except (OSError, subprocess.SubprocessError):
+        pass
     return s
 
 def credentials(s):
@@ -1030,7 +1021,7 @@ def uninstall():
           '缺少安装记录、程序、数据库或服务文件，未执行卸载。')
     s = json.loads(STATE.read_text())
     expected_sha = s.get('install_sha') or (LEGACY_INSTALL_SHA if s.get('version')=='v1.7.1' else '')
-    check(VERSION_RE.fullmatch(s.get('version') or '') and s.get('uuid') and s.get('name') and
+    check(s.get('version') and s.get('uuid') and s.get('name') and
           expected_sha and hashlib.sha256((BASE/'install.sh').read_bytes()).hexdigest()==expected_sha and
           str(BINARY) in unit.read_text(),'服务与本脚本的安装记录不匹配。')
     with contextlib.closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as con:
@@ -1106,7 +1097,7 @@ def main():
     check(ACTION=='install' or STATE.exists(),'没有可供更新的节点。')
     if STATE.exists():
         s = json.loads(STATE.read_text())
-        check(VERSION_RE.fullmatch(s.get('version') or '') and BINARY.is_file(),
+        check(s.get('version') and BINARY.is_file(),
               '上次安装未完成，请检查 /root/.sui-auto/ 和服务状态。')
         print('检测到安装记录。保留账号和节点密钥，核对浏览器指纹并重新测速选站。')
     else:
