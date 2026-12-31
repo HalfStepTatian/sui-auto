@@ -180,7 +180,10 @@ def fetch(address, limit, timeout=20, family=''):
     return data
 
 def public(addr):
-    a = ipaddress.ip_address(addr)
+    try:
+        a = ipaddress.ip_address(addr)
+    except ValueError:
+        return False
     return a.is_global and not a.is_multicast and not a.is_reserved and '%' not in addr
 
 def locate():
@@ -470,10 +473,15 @@ def decode_page(data,encoding,charset):
         try:
             # 拼接成员共享输出上限。达到上限即解析前缀，不能传 max_length=0。
             page = bytearray()
-            while data and len(page)<PAGE_LIMIT:
+            for _ in range(8):
+                if not data or len(page)>=PAGE_LIMIT:
+                    break
                 decoder = zlib.decompressobj(16+zlib.MAX_WBITS)
                 page.extend(decoder.decompress(data,PAGE_LIMIT-len(page)))
-                data = decoder.unused_data
+                next_data = decoder.unused_data
+                if not next_data or len(next_data)>=len(data):
+                    break
+                data = next_data
             if not page:
                 raise ValueError('gzip 首页未解出有效数据')
             data = bytes(page)
@@ -576,12 +584,12 @@ def preferred_domain(sample,exclude):
             if times:
                 mean = sum(times)/len(times)
                 msg += '，平均 %.1f ms' % mean
-                ranked.append((mean,-len(times),host))
+                ranked.append((-len(times),mean,host))
             print(msg)
             for reason in dict.fromkeys(errors):
                 print('      失败 %d 次：%s' % (errors.count(reason),reason))
     if ranked:
-        mean,_,host = min(ranked)
+        _,mean,host = min(ranked)
         return host,'内置域名 · 平均握手 %.1f ms' % mean
 
 def probe_reason(stage,exc):
@@ -600,6 +608,24 @@ def probe_reason(stage,exc):
     if isinstance(exc,ValueError):
         return str(exc)
     return stage+'失败：'+(exc.strerror or str(exc))
+
+@functools.lru_cache(maxsize=1)
+def has_ipv4():
+    try:
+        with socket.socket(socket.AF_INET) as sock:
+            sock.bind(('0.0.0.0',0))
+        return True
+    except OSError:
+        return False
+
+@functools.lru_cache(maxsize=1)
+def has_ipv6():
+    try:
+        with socket.socket(socket.AF_INET6) as sock:
+            sock.bind(('::',0))
+        return True
+    except OSError:
+        return False
 
 def select_domain(ip,exclude='',country='',state=None):
     ctx = ssl.create_default_context()
@@ -625,8 +651,15 @@ def select_domain(ip,exclude='',country='',state=None):
             if str(addr) not in families[addr.version]:
                 families[addr.version].append(str(addr))
         same,other = families[own.version],families[6 if own.version==4 else 4]
-        # 优先同族前两个地址，保留一次跨族尝试。
-        return (same[:2]+other[:1]+same[2:]+other[1:])[:3]
+        other_supported = has_ipv6() if own.version==4 else has_ipv4()
+        # 优先同族前两个地址；仅在本机支持跨族协议栈时保留一次跨族尝试。
+        if other_supported:
+            candidates_ips = same[:2]+other[:1]+same[2:]+other[1:]
+        else:
+            candidates_ips = same
+        if not candidates_ips:
+            raise ValueError('DNS 未返回本机可用的 IPv'+str(own.version)+' 地址')
+        return candidates_ips[:3]
 
     # 同一域名串行探测。失败后轮换地址，成功则后续复测优先用同一地址。
     cursor = {}
@@ -661,6 +694,8 @@ def select_domain(ip,exclude='',country='',state=None):
             reason = ' / '.join(dict.fromkeys(reasons))
         if errors is not None:
             errors.append(reason)
+        elif redirect_addrs:
+            print('   '+h+' 握手未通过（'+reason+'），尝试检查 HTTPS 跳转')
         else:
             print('   '+h+' 测速失败：'+reason)
     print('   测试可选内置域名，每站 3 次 TCP + TLS 握手')
@@ -715,18 +750,12 @@ def select_domain(ip,exclude='',country='',state=None):
     print('   '+mode)
     return h,mode
 
-def has_ipv6():
-    try:
-        with socket.socket(socket.AF_INET6) as sock:
-            sock.bind(('::',0))
-        return True
-    except OSError:
-        return False
-
-def free_port(p, ipv6=None):
-    families = ([socket.AF_INET6] if ipv6 is True else
-                [socket.AF_INET] if ipv6 is False else
-                ([socket.AF_INET, socket.AF_INET6] if has_ipv6() else [socket.AF_INET]))
+def free_port(p):
+    families = []
+    if has_ipv4():
+        families.append(socket.AF_INET)
+    if has_ipv6():
+        families.append(socket.AF_INET6)
     for family in families:
         try:
             with socket.socket(family) as sock:
@@ -738,7 +767,7 @@ def free_port(p, ipv6=None):
                     sock.bind(('0.0.0.0',p))
         except OSError:
             return False
-    return True
+    return bool(families)
 
 def prepare():
     step('检查端口和出口 IP')
@@ -752,7 +781,7 @@ def prepare():
         ports = [int(raw_port)]
     else:
         ports = [443,8443,2053,2083]
-    port = next((p for p in ports if free_port(p, True if ':' in ip else None)),None)
+    port = next((p for p in ports if free_port(p)),None)
     check(port, '无可用节点端口，请指定空闲的 SUI_PORT。')
     print('   服务器 %s  节点名称 %s  TCP %d' % (ip,tag,port))
     step('选择 REALITY 握手域名')
@@ -1042,6 +1071,8 @@ def uninstall():
     unit.unlink()
     if not OPENRC:
         run('systemctl','daemon-reload')
+        subprocess.run(['systemctl','reset-failed','s-ui.service'],
+                       stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     shutil.rmtree(BASE)
     print('S-UI 已卸载，未创建备份。')
 
