@@ -1,6 +1,6 @@
 # sui-auto
 
-在 Linux VPS 上自动拉取 [S-UI](https://github.com/alireza0/s-ui) 最新正式版，通过本机 API 一键创建 **VLESS + REALITY + Vision** 节点。节点名称按公网 IP 归属地自动生成，管理员账号和密码由官方安装程序随机生成并保存在 `/root/sui-admin.md`。
+在 Linux VPS 上自动拉取 [S-UI](https://github.com/alireza0/s-ui) 最新正式版，通过本机 API 一键创建 **VLESS + REALITY + Vision** 节点。节点名称按公网 IP 归属地自动生成，所有面板凭据、SSH 隧道命令和节点导入链接统一保存在 `/root/S-UI.md`。
 
 > 使用 `root` 登录 VPS，确保已安装 `bash` 和 `curl`。Alpine 默认使用 `ash`，请先执行 `bash` 再粘贴下方命令。
 
@@ -38,17 +38,16 @@ bash <(curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-auto/main
 
 | 查看内容 | 在 VPS 上执行 |
 | --- | --- |
-| 面板 SSH 隧道命令、管理账号与密码（权限 `600`） | `cat /root/sui-admin.md` |
-| 一键版安装结果与 `vless://` 导入链接 | `cat /root/.sui-auto/result.txt` |
+| 一键版全部信息（面板账号密码、SSH 隧道命令、节点参数与 `vless://` 链接，权限 `600`） | `cat /root/S-UI.md` |
 | 交互版安装结果与导入链接 | `cat /root/.sui-interactive/result.txt` |
 
-一键版会自动将面板端口 `2095` 和订阅端口 `2096` 绑定到 **`127.0.0.1`**（不暴露公网，公网扫描不到登录页）。脚本会自动识别当前 SSH 端口并把精确隧道命令写入 `/root/sui-admin.md`，在本地电脑运行并保持连接后，浏览器打开 `http://127.0.0.1:2095/app/` 即可：
+一键版会自动将面板端口 `2095` 和订阅端口 `2096` 绑定到 **`127.0.0.1`**（不暴露公网，公网扫描不到登录页）。脚本会自动识别当前 SSH 端口并把精确隧道命令写入 `/root/S-UI.md`，在本地电脑运行并保持连接后，浏览器打开 `http://127.0.0.1:2095/app/` 即可：
 
 ```bash
 ssh -N -L 2095:127.0.0.1:2095 root@<VPS公网IP>   # 非 22 端口会自动带上 -p <SSH端口>
 ```
 
-若 `/root/sui-admin.md` 与已有文档冲突，脚本会保留原文件并写入备用路径 `/root/sui-admin-auto.md`。手动修改面板密码后，该文件不会自动更新。
+若 `/root/S-UI.md` 与已有文档冲突，脚本会保留原文件并写入备用路径 `/root/S-UI-auto.md`。手动修改面板密码后，该文件不会自动更新。
 
 > [!WARNING]
 > 脚本**不会修改防火墙**，请在云安全组及主机防火墙中放行实际节点端口（`2095`/`2096` 仅监听本机，无需对外放行）。脚本核验覆盖本机配置、sing-box 内核、分享链接和端口监听，不包含公网安全组连通性与真实客户端流量测试。登录文件和节点链接含敏感凭据，请勿公开。

@@ -79,8 +79,9 @@ import uuid, functools
 from pathlib import Path
 
 BASE = Path('/root/.sui-auto')
-STATE, LOG, RESULT = (BASE / n for n in ('state.json', 'installer.log', 'result.txt'))
-ADMIN_MD = Path('/root/sui-admin.md')
+STATE, LOG = (BASE / n for n in ('state.json', 'installer.log'))
+INFO_MD = Path('/root/S-UI.md')
+LEGACY_ADMIN_MD = Path('/root/sui-admin.md')
 PANEL = 'http://127.0.0.1:2095'
 BINARY = Path('/usr/local/s-ui/sui')
 INSTALL_URL = 'https://raw.githubusercontent.com/alireza0/s-ui/master/install.sh'
@@ -128,15 +129,34 @@ def ssh_tunnel_cmd(s, include_port=True):
     pflag = (' -p '+str(port)) if port and port!=22 else ''
     return 'ssh -N'+pflag+' -L 2095:127.0.0.1:2095 root@'+s['ip']
 
-def admin_markdown(s):
-    return ('# S-UI 面板登录信息\n\n'
-            '- 面板地址（通过 SSH 隧道） ' + PANEL + '/app/\n'
-            '- 管理账号 `' + s['username'] + '`\n'
-            '- 管理密码 `' + s['password'] + '`\n\n'
-            '面板（2095）与订阅（2096）默认仅监听 127.0.0.1，不暴露公网。\n'
-            '在本地电脑运行以下命令并保持连接，再打开上方面板地址：\n\n'
-            '```bash\n' + ssh_tunnel_cmd(s) + '\n```\n\n'
-            '请妥善保管此文件。手动修改密码后，此处记录不会自动更新。\n').encode('utf-8')
+def info_markdown(s, link, local_panel=True):
+    ip = s['ip']
+    endpoint = ('['+ip+']' if ':' in ip else ip)+':'+str(s['port'])
+    if local_panel:
+        panel_block = ('- 面板地址：`'+PANEL+'/app/`（仅本机监听，不暴露公网）\n'
+                       '- 管理账号：`'+s['username']+'`\n'
+                       '- 管理密码：`'+s['password']+'`\n\n'
+                       '面板（2095）与订阅（2096）默认仅监听 `127.0.0.1`，不暴露公网。\n'
+                       '在本地电脑运行以下命令并保持连接，再打开上方面板地址：\n\n'
+                       '```bash\n'+ssh_tunnel_cmd(s)+'\n```\n')
+    else:
+        panel_block = ('- 面板地址：'+panel_url(s)+'\n'
+                       '- 管理账号：`'+s['username']+'`\n'
+                       '- 管理密码：`'+s['password']+'`\n')
+    return ('# S-UI 部署与连接信息\n\n'
+            '## 面板登录\n\n'
+            '- S-UI 版本：`'+s['version']+'`\n'
+            +panel_block+'\n'
+            '## 节点信息\n\n'
+            '- 协议：`VLESS + REALITY + Vision`\n'
+            '- 节点名称：`'+s['tag']+'`\n'
+            '- 节点地址：`'+endpoint+'`（TCP）\n'
+            '- 握手网站：`https://'+s['domain']+'/`\n'
+            '- 域名选择：`'+s['mode']+'`\n'
+            '- 浏览器指纹：`'+fingerprint(s)+'`\n\n'
+            '## 客户端导入链接\n\n'
+            '```text\n'+link+'\n```\n\n'
+            '> 权限 600，仅 root 可读写，请妥善保管。手动修改面板密码后，此处记录不会自动更新。\n').encode('utf-8')
 
 def legacy_admin_markdowns(s):
     public_md = ('# S-UI 面板登录信息\n\n'
@@ -160,24 +180,43 @@ def legacy_admin_markdowns(s):
                   '在本地电脑运行以下命令并保持连接，再打开上方面板地址：\n\n'
                   '```bash\n' + ssh_tunnel_cmd(s, include_port=False) + '\n```\n\n'
                   '请妥善保管此文件。手动修改密码后，此处记录不会自动更新。\n').encode('utf-8')
-    return (public_md, old_ssh_md, no_port_md)
+    with_port_md = ('# S-UI 面板登录信息\n\n'
+                    '- 面板地址（通过 SSH 隧道） ' + PANEL + '/app/\n'
+                    '- 管理账号 `' + s['username'] + '`\n'
+                    '- 管理密码 `' + s['password'] + '`\n\n'
+                    '面板（2095）与订阅（2096）默认仅监听 127.0.0.1，不暴露公网。\n'
+                    '在本地电脑运行以下命令并保持连接，再打开上方面板地址：\n\n'
+                    '```bash\n' + ssh_tunnel_cmd(s) + '\n```\n\n'
+                    '请妥善保管此文件。手动修改密码后，此处记录不会自动更新。\n').encode('utf-8')
+    return (public_md, old_ssh_md, no_port_md, with_port_md)
 
-def save_admin_md(s):
-    # 仅迁移与旧版模板和当前凭据完全一致的文档。
-    payload = admin_markdown(s)
-    legacies = legacy_admin_markdowns(s)
-    sizes = {len(payload), *(len(x) for x in legacies)}
-    for path in (ADMIN_MD, ADMIN_MD.with_name('sui-admin-auto.md')):
+def cleanup_legacy_docs(s):
+    if s.get('username') and s.get('password'):
+        legacies = legacy_admin_markdowns(s)
+        for md in (LEGACY_ADMIN_MD, LEGACY_ADMIN_MD.with_name('sui-admin-auto.md')):
+            if not md.is_symlink() and md.is_file() and md.stat().st_size<4096 and md.read_bytes() in legacies:
+                md.unlink()
+    old_res = BASE/'result.txt'
+    if not old_res.is_symlink() and old_res.is_file():
+        old_res.unlink()
+
+def save_info_md(s, link, local_panel=True):
+    payload = info_markdown(s, link, local_panel)
+    new_sha = hashlib.sha256(payload).hexdigest()
+    prev_sha = s.get('doc_sha', '')
+    for path in (INFO_MD, INFO_MD.with_name('S-UI-auto.md')):
         try:
             with path.open('xb') as f:
                 path.chmod(0o600)
                 f.write(payload)
         except FileExistsError:
-            if (path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1
-                    or path.stat().st_size not in sizes):
+            if path.is_symlink() or not path.is_file() or path.stat().st_nlink!=1 or path.stat().st_size>16384:
                 continue
             old = path.read_bytes()
-            if old in legacies:
+            old_sha = hashlib.sha256(old).hexdigest()
+            if old_sha not in (new_sha, prev_sha):
+                continue
+            if old!=payload:
                 import tempfile
                 tmp_name = None
                 try:
@@ -190,12 +229,11 @@ def save_admin_md(s):
                     if tmp_name:
                         with contextlib.suppress(OSError):
                             os.unlink(tmp_name)
-            elif old != payload:
-                continue
             path.chmod(0o600)
-        print('面板登录信息已保存到 '+str(path)+'（600，仅 root 可读写）。')
-        return
-    raise RuntimeError('登录信息文件重名，已保留原文件。请检查 /root/sui-admin*.md。')
+        s['doc_sha'] = new_sha
+        cleanup_legacy_docs(s)
+        return path
+    raise RuntimeError('信息文件重名，已保留原文件。请检查 /root/S-UI*.md。')
 
 def fetch(address, limit, timeout=20, family=''):
     cmd = ['curl', '-q', '-fsSL', '--proto', '=https', '--noproxy', '*',
@@ -891,11 +929,12 @@ def uninstall():
         log = Path('/var/log/s-ui.log')
         if not log.is_symlink() and log.is_file():
             log.unlink()
-    if s.get('username') and s.get('password'):
-        templates = (admin_markdown(s), *legacy_admin_markdowns(s))
-        for md in (ADMIN_MD,ADMIN_MD.with_name('sui-admin-auto.md')):
-            if not md.is_symlink() and md.is_file() and md.stat().st_size<4096 and md.read_bytes() in templates:
+    if s.get('doc_sha'):
+        for md in (INFO_MD,INFO_MD.with_name('S-UI-auto.md')):
+            if (not md.is_symlink() and md.is_file() and md.stat().st_size<16384
+                    and hashlib.sha256(md.read_bytes()).hexdigest()==s['doc_sha']):
                 md.unlink()
+    cleanup_legacy_docs(s)
     shutil.rmtree(app)
     unit.unlink()
     if not OPENRC:
@@ -935,8 +974,6 @@ def main():
     panel.api('login',{'user':s['username'],'pass':s['password']})
     try:
         local_panel = lock_panel_local(panel, s)
-        step('保存已验证的面板登录信息')
-        save_admin_md(s)
         if (ACTION=='refresh' or 'pending' in s or s.get('ranking')!=4
                 or s.get('fingerprint') not in FINGERPRINTS):
             step('重新筛选握手域名并更新原节点')
@@ -946,25 +983,13 @@ def main():
     finally:
         with contextlib.suppress(Exception):
             panel.api('logout')
-    ip = s['ip']
-    panel_line = (PANEL+'/app/（仅本机监听，不暴露公网）\n'
-                  'SSH 隧道          '+ssh_tunnel_cmd(s)
-                  if local_panel else panel_url(s))
-    summary = ('S-UI '+s['version']+' | VLESS + REALITY + Vision\n'
-               '面板地址          '+panel_line+'\n'
-               '管理账号          '+s['username']+'\n管理密码          '+s['password']+'\n'
-               '入站及客户端名称  '+s['tag']+'\n'
-               '节点              '+('['+ip+']' if ':' in ip else ip)+':'+str(s['port'])+' TCP\n'
-               '握手网站          https://'+s['domain']+'/\n'
-               '域名选择          '+s['mode']+'\n'
-               '浏览器指纹        '+fingerprint(s)+'\n'
-               '客户端导入链接\n'+link+'\n')
-    write(RESULT,summary)
+    step('保存全部面板与节点信息')
+    doc_path = save_info_md(s, link, local_panel)
     s['completed'] = True
     commit(s)
-    print('\n本机配置和监听检查通过。凭据和链接保存在 '+str(RESULT)+'（600）。')
+    print('\n本机配置和监听检查通过。全部信息已保存到 '+str(doc_path)+'（600，仅 root 可读写）。')
     if sys.stdout.isatty() or ENV('SSH_CONNECTION') or ENV('SUI_SHOW')=='1':
-        print(summary)
+        print('\n'+doc_path.read_text(encoding='utf-8'))
     if local_panel:
         print('请在云安全组和主机防火墙放行节点 TCP '+str(s['port'])+
               '（2095/2096 仅监听 127.0.0.1，无需对外放行）。未修改防火墙，公网连通性需从客户端验证。')
