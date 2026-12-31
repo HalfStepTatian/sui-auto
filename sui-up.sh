@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# S-UI 最新版 | Alpine + OpenRC / Debian / Ubuntu | bash sui-auto.sh
-# 可选：SUI_IP=公网IP SUI_PORT=8443 bash sui-auto.sh
-# bash sui-auto.sh --refresh-domain  重新筛选已安装节点的域名
-# bash sui-auto.sh --uninstall       永久删除整个面板及数据，不备份
+# S-UI 最新版 | Alpine + OpenRC / Debian / Ubuntu | bash sui-up.sh
+# 可选：SUI_IP=公网IP SUI_PORT=8443 bash sui-up.sh
+# bash sui-up.sh --refresh-domain  重新筛选已安装节点的域名
+# bash sui-up.sh --uninstall       永久删除整个面板及数据，不备份
 # 先读完整个命令块，防止管道传输中断后执行残缺脚本。
 {
 set -Eeuo pipefail
@@ -11,12 +11,12 @@ export DEBIAN_FRONTEND=noninteractive SUI_LANG=en LC_ALL=C.UTF-8
 unset SUI_DB_FOLDER SUI_DEBUG BASH_ENV
 umask 077
 die() { printf '错误：%s\n' "$*" >&2; exit 1; }
-[[ $EUID == 0 ]] || die '需要 root 权限，请用 sudo bash sui-auto.sh。'
+[[ $EUID == 0 ]] || die '需要 root 权限，请用 sudo bash sui-up.sh。'
 case "${1:-}" in
     ''|--install) export SUI_ACTION=install ;;
     refresh|--refresh-domain) export SUI_ACTION=refresh ;;
     uninstall|--uninstall) export SUI_ACTION=uninstall ;;
-    *) die '用法：bash sui-auto.sh [--install|--refresh-domain|--uninstall]' ;;
+    *) die '用法：bash sui-up.sh [--install|--refresh-domain|--uninstall]' ;;
 esac
 [[ $# -le 1 ]] || die '只接受一个操作参数。'
 if [[ -r /etc/os-release ]]; then

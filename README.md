@@ -11,7 +11,7 @@
 ### 一键安装 / 核对状态
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-up/main/sui-auto.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-up/main/sui-up.sh)
 ```
 
 > 可选环境变量：`SUI_IP=<公网IP>`、`SUI_PORT=<空闲端口>`（例如 `SUI_PORT=8443 bash <(curl -fsSL ...)`）。  
@@ -20,7 +20,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-up/main/s
 ### 更换域名
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-up/main/sui-auto.sh) refresh
+bash <(curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-up/main/sui-up.sh) refresh
 ```
 
 ### 一键卸载（永久删除整个面板，不备份）
@@ -29,7 +29,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-up/main/s
 > **执行后立即停止并永久删除整个 S-UI 面板、所有节点、账号和数据库，无需二次确认且不创建备份。** 请确认没有其他用户依赖该面板后再执行。
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-up/main/sui-auto.sh) uninstall
+bash <(curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-up/main/sui-up.sh) uninstall
 ```
 
 ---
