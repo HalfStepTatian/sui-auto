@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# S-UI v1.7.1 | Alpine + OpenRC / Debian / Ubuntu | bash sui-auto.sh
-# 可选：SUI_IP=公网IP SUI_PORT=8443 bash sui-auto.sh
+# S-UI 最新正式版 | Alpine + OpenRC / Debian / Ubuntu | bash sui-auto.sh
+# 可选：SUI_IP=公网IP SUI_PORT=8443 SUI_VERSION=v1.7.2 bash sui-auto.sh
 # bash sui-auto.sh --refresh-domain  重新筛选已安装节点的域名
 # bash sui-auto.sh --uninstall       永久删除整个面板及数据，不备份
 # 先读完整个命令块，防止管道传输中断后执行残缺脚本。
@@ -83,8 +83,8 @@ STATE, LOG, RESULT = (BASE / n for n in ('state.json', 'installer.log', 'result.
 ADMIN_MD = Path('/root/sui-admin.md')
 PANEL = 'http://127.0.0.1:2095'
 BINARY = Path('/usr/local/s-ui/sui')
-VERSION = 'v1.7.1'
-INSTALL_SHA = 'dd006096233be273514f476fcc804b17c158d9133de5192f86a61c80415abcdb'
+VERSION_RE = re.compile(r'v[0-9]+\.[0-9]+\.[0-9]+')
+LEGACY_INSTALL_SHA = 'dd006096233be273514f476fcc804b17c158d9133de5192f86a61c80415abcdb'
 FLOW = 'xtls-rprx-vision'
 ENV = os.environ.get
 ACTION = ENV('SUI_ACTION','install')
@@ -769,6 +769,32 @@ def free_port(p):
             return False
     return bool(families)
 
+def latest_version():
+    override = ENV('SUI_VERSION','').strip()
+    if override:
+        check(VERSION_RE.fullmatch(override), 'SUI_VERSION 格式必须为 vX.Y.Z（例如 v1.7.2）。')
+        return override
+    try:
+        cmd = ['curl', '-q', '-fsSI', '--proto', '=https', '--noproxy', '*',
+               '--connect-timeout', '6', '--max-time', '12',
+               'https://github.com/alireza0/s-ui/releases/latest']
+        headers = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=15).decode('latin-1', 'replace')
+        for line in headers.splitlines():
+            if line.lower().startswith('location:'):
+                m = re.search(r'/releases/tag/(v[0-9]+\.[0-9]+\.[0-9]+)\s*$', line)
+                if m:
+                    return m.group(1)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        data = json.loads(fetch('https://api.github.com/repos/alireza0/s-ui/releases/latest', 65536, 12))
+        tag = data.get('tag_name', '')
+        if not data.get('draft') and not data.get('prerelease') and VERSION_RE.fullmatch(tag):
+            return tag
+    except Exception:
+        pass
+    raise RuntimeError('无法获取 S-UI 最新正式版本号，请稍后重试或通过 SUI_VERSION=vX.Y.Z 指定版本。')
+
 def prepare():
     step('检查端口和出口 IP')
     check(all(free_port(p) for p in (2095,2096)), '默认端口 2095 或 2096 已占用。')
@@ -784,21 +810,25 @@ def prepare():
     port = next((p for p in ports if free_port(p)),None)
     check(port, '无可用节点端口，请指定空闲的 SUI_PORT。')
     print('   服务器 %s  节点名称 %s  TCP %d' % (ip,tag,port))
+    step('获取 S-UI 最新正式版本')
+    version = latest_version()
+    print('   目标版本 S-UI ' + version)
     step('选择 REALITY 握手域名')
-    s = dict(version=VERSION, ip=ip, country=country, port=port, ranking=3,
+    s = dict(version=version, ip=ip, country=country, port=port, ranking=3,
              fingerprint=secrets.choice(FINGERPRINTS),
              tag=tag, tls_name='VLESS-Reality-'+secrets.token_hex(3), name='u'+secrets.token_hex(12),
              uuid=str(uuid.uuid4()), sid=secrets.token_hex(8))
     s['domain'],s['mode'] = select_domain(ip,'',country,state=s)
-    step('校验官方安装脚本并采用默认设置安装 S-UI '+VERSION)
-    code = fetch('https://raw.githubusercontent.com/alireza0/s-ui/'+VERSION+'/install.sh', 200000)
-    check(hashlib.sha256(code).hexdigest() == INSTALL_SHA, '安装脚本 SHA-256 不匹配，已停止。')
+    step('下载官方安装脚本并采用默认设置安装 S-UI '+version)
+    code = fetch('https://raw.githubusercontent.com/alireza0/s-ui/'+version+'/install.sh', 200000)
+    check(code.startswith(b'#!/') and b's-ui' in code, '官方安装脚本内容异常，已停止。')
+    s['install_sha'] = hashlib.sha256(code).hexdigest()
     installer = BASE/'install.sh'
     installer.write_bytes(code)
     commit(s)
     with LOG.open('xb') as log:
         # 私有目录和日志保持 0700/0600，系统软件包使用常规 umask。
-        proc = subprocess.run(['bash','-c','umask 022; exec bash "$@"','sui',str(installer),VERSION],
+        proc = subprocess.run(['bash','-c','umask 022; exec bash "$@"','sui',str(installer),version],
                               input=b'n\n', stdout=log, stderr=subprocess.STDOUT)
     if proc.returncode != 0 or not BINARY.exists():
         LOG.replace(BASE/'failed.log')
@@ -943,7 +973,7 @@ def configure(panel,s):
     def detail():
         return api('clients?id='+str(c['id']))['clients'][0]
     check(c['enable'] and detail()['config']['vless']==user, '用户配置已更改。')
-    # 与 S-UI v1.7.1 新建入站表单一致。已有入站只读，沿用面板中的监听地址。
+    # 与 S-UI 新建入站表单一致。已有入站只读，沿用面板中的监听地址。
     inbound = dict(type='vless',enable=True,tag=s['tag'],listen='::' if has_ipv6() else '0.0.0.0',listen_port=port,
                    tls_id=tls['id'],addrs=[dict(server=ip,server_port=port,remark='')],out_json={})
     row = panel.ensure('inbounds',inbound,str(c['id']))
@@ -1011,8 +1041,9 @@ def uninstall():
     check(STATE.is_file() and BINARY.is_file() and db.is_file() and unit.is_file(),
           '缺少安装记录、程序、数据库或服务文件，未执行卸载。')
     s = json.loads(STATE.read_text())
-    check(s.get('version')==VERSION and s.get('uuid') and s.get('name') and
-          hashlib.sha256((BASE/'install.sh').read_bytes()).hexdigest()==INSTALL_SHA and
+    expected_sha = s.get('install_sha') or (LEGACY_INSTALL_SHA if s.get('version')=='v1.7.1' else '')
+    check(VERSION_RE.fullmatch(s.get('version') or '') and s.get('uuid') and s.get('name') and
+          expected_sha and hashlib.sha256((BASE/'install.sh').read_bytes()).hexdigest()==expected_sha and
           str(BINARY) in unit.read_text(),'服务与本脚本的安装记录不匹配。')
     with contextlib.closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as con:
         row = con.execute('SELECT config FROM clients WHERE name=?',(s['name'],)).fetchone()
@@ -1087,7 +1118,8 @@ def main():
     check(ACTION=='install' or STATE.exists(),'没有可供更新的节点。')
     if STATE.exists():
         s = json.loads(STATE.read_text())
-        check(s['version']==VERSION and BINARY.is_file(), '上次安装未完成，请检查 /root/.sui-auto/ 和服务状态。')
+        check(VERSION_RE.fullmatch(s.get('version') or '') and BINARY.is_file(),
+              '上次安装未完成，请检查 /root/.sui-auto/ 和服务状态。')
         print('检测到安装记录。保留账号和节点密钥，核对浏览器指纹并重新测速选站。')
     else:
         check(not LOG.exists(), '存在未处理的安装日志，已停止。')
@@ -1113,7 +1145,7 @@ def main():
         with contextlib.suppress(Exception):
             panel.api('logout')
     ip = s['ip']
-    summary = ('S-UI '+VERSION+' | VLESS + REALITY + Vision\n'
+    summary = ('S-UI '+s['version']+' | VLESS + REALITY + Vision\n'
                '面板地址          '+panel_url(s)+'\n'
                '管理账号          '+s['username']+'\n管理密码          '+s['password']+'\n'
                '入站及客户端名称  '+s['tag']+'\n'

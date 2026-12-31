@@ -1,6 +1,6 @@
 # sui-auto
 
-在 Linux VPS 上自动部署 [S-UI](https://github.com/alireza0/s-ui)（`v1.7.1`），通过本机 API 一键创建 **VLESS + REALITY + Vision** 节点。节点名称按公网 IP 归属地自动生成，管理员账号和密码由官方安装程序随机生成并保存在 `/root/sui-admin.md`。
+在 Linux VPS 上自动拉取 [S-UI](https://github.com/alireza0/s-ui) 最新正式版，通过本机 API 一键创建 **VLESS + REALITY + Vision** 节点。节点名称按公网 IP 归属地自动生成，管理员账号和密码由官方安装程序随机生成并保存在 `/root/sui-admin.md`。
 
 > 使用 `root` 登录 VPS，确保已安装 `bash` 和 `curl`。Alpine 默认使用 `ash`，请先执行 `bash` 再粘贴下方命令。
 
@@ -14,7 +14,7 @@
 bash <(curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-auto/main/sui-auto.sh)
 ```
 
-> 可选环境变量：`SUI_IP=<公网IP>`、`SUI_PORT=<空闲端口>`（例如 `SUI_PORT=8443 bash <(curl -fsSL ...)`）。  
+> 可选环境变量：`SUI_IP=<公网IP>`、`SUI_PORT=<空闲端口>`、`SUI_VERSION=<版本号>`（例如 `SUI_PORT=8443 bash <(curl -fsSL ...)`；不填 `SUI_VERSION` 则自动拉取官方最新正式版）。  
 > 重复运行会保留原账号、密码、UUID、密钥与合规指纹，重新测速选站；**域名或指纹变化后请重新导入最新 `vless://` 链接**。
 
 ### 更换域名
@@ -53,7 +53,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-auto/main
 
 - **系统与架构**：支持 Alpine Linux（OpenRC）、Debian、Ubuntu（systemd），架构为 `x86_64` 或 `arm64`，需要 Python 3.8+（缺失时自动安装 `python3`、`curl`、`ca-certificates`）。
 - **端口与双栈适配**：首次安装需确保 `2095`、`2096` 空闲；节点端口默认按 `443 → 8443 → 2053 → 2083` 顺序选取首个空闲端口。脚本会按本机实际支持的 IPv4 / IPv6 协议栈检测端口占用，禁用 IPv6 的纯 IPv4 机器自动监听 `0.0.0.0`。
-- **供应链与防误伤**：锁定官方 `v1.7.1` `install.sh` 的 SHA-256 哈希；本机 API 仅访问 `127.0.0.1` 且禁用代理与重定向，并通过 `/proc` 校验端口归属进程。检测到已有 S-UI / sing-box、人工改过 TLS/用户配置、或共用 TLS 时会立即停止，不覆盖原有配置。
+- **版本拉取与防误伤**：首次安装自动获取 `alireza0/s-ui` 最新正式版 Release tag 并下载对应 tag 的官方 `install.sh`（将实际版本与脚本 SHA-256 存入本地记录供卸载核对，兼容已有 `v1.7.1` 老节点）；本机 API 仅访问 `127.0.0.1` 且禁用代理与重定向，并通过 `/proc` 校验端口归属进程。检测到已有 S-UI / sing-box、人工改过 TLS/用户配置、或共用 TLS 时会立即停止，不覆盖原有配置。
 - **断线恢复与互斥锁**：修改域名前先落盘意图并回读核对面板、sing-box 内核与分享链接；使用独立锁 `/run/sui-auto.lock` 防止并发冲突。
 
 ---
