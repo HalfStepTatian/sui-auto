@@ -1,4 +1,4 @@
-# sui-auto
+# sui-up
 
 在 Linux VPS 上自动拉取 [S-UI](https://github.com/alireza0/s-ui) 最新正式版，通过本机 API 一键创建 **VLESS + REALITY + Vision** 节点。节点名称按公网 IP 归属地自动生成，所有面板凭据、SSH 隧道命令和节点导入链接统一保存在 `/root/S-UI.md`。
 
@@ -11,7 +11,7 @@
 ### 一键安装 / 核对状态
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-auto/main/sui-auto.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-up/main/sui-auto.sh)
 ```
 
 > 可选环境变量：`SUI_IP=<公网IP>`、`SUI_PORT=<空闲端口>`（例如 `SUI_PORT=8443 bash <(curl -fsSL ...)`）。  
@@ -20,7 +20,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-auto/main
 ### 更换域名
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-auto/main/sui-auto.sh) refresh
+bash <(curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-up/main/sui-auto.sh) refresh
 ```
 
 ### 一键卸载（永久删除整个面板，不备份）
@@ -29,7 +29,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-auto/main
 > **执行后立即停止并永久删除整个 S-UI 面板、所有节点、账号和数据库，无需二次确认且不创建备份。** 请确认没有其他用户依赖该面板后再执行。
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-auto/main/sui-auto.sh) uninstall
+bash <(curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-up/main/sui-auto.sh) uninstall
 ```
 
 ---
@@ -100,19 +100,19 @@ ssh -N -L 2095:127.0.0.1:2095 root@<VPS公网IP>   # 非 22 端口会自动带�
 ### 安装或管理已有节点
 
 ```bash
-bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-auto/main/sui-interactive.sh | bash'
+bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-up/main/sui-interactive.sh | bash'
 ```
 
 ### 更换域名
 
 ```bash
-bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-auto/main/sui-interactive.sh | bash -s refresh'
+bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-up/main/sui-interactive.sh | bash -s refresh'
 ```
 
 ### 卸载（停止整个面板并备份）
 
 ```bash
-bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-auto/main/sui-interactive.sh | bash -s uninstall'
+bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-up/main/sui-interactive.sh | bash -s uninstall'
 ```
 
 ### 已安装时的管理菜单
