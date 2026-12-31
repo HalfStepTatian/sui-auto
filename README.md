@@ -62,7 +62,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/HalfStepTatian/sui-auto/main
 
 ### 1. 内置域名优先测速
 
-- 并行探测 `addons.mozilla.org` 和 `tesla.com`，每站连接 443 端口 3 次，严格校验公网解析、证书信任链、TLS 1.3 和 HTTP/2（`h2`）。
+- 并行探测 `addons.mozilla.org` 和 `www.tesla.com`，每站连接 443 端口 3 次，严格校验公网解析、证书信任链、TLS 1.3 和 HTTP/2（`h2`）。
 - 支持多地址轮换，并按本机实际协议栈过滤地址族（纯 IPv4 机不浪费探测次数在不可用的 IPv6 上）。
 - 至少成功 1 次即视为可用：**优先选择握手成功次数更多的域名，成功次数相同时选择平均握手耗时更低的域名**；失败时按原因归类展示次数。
 - 内置域名不检查地区榜单、GFWList 或网页正文；仅当可选内置域名全部不可用时，才启动下方地区榜单抓取。

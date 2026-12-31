@@ -562,7 +562,7 @@ def fastest(hosts,visit,sample):
                 return winner
     raise RuntimeError('本次当地前 20 名候选均未通过网页和握手复测，未修改配置。请稍后重试。')
 
-PREFERRED = ('addons.mozilla.org','tesla.com')
+PREFERRED = ('addons.mozilla.org','www.tesla.com')
 FINGERPRINTS = ('edge','qq','360','safari')
 
 def preferred_domain(sample,exclude):
