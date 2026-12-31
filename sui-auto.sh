@@ -119,26 +119,35 @@ def panel_url(s):
 
 def admin_markdown(s):
     return ('# S-UI 面板登录信息\n\n'
-            '- 面板地址 '+panel_url(s)+'\n'
+            '- 面板地址（通过 SSH 隧道） ' + PANEL + '/app/\n'
             '- 管理账号 `' + s['username'] + '`\n'
             '- 管理密码 `' + s['password'] + '`\n\n'
-            '默认 HTTP 未加密，请通过可信网络访问，限制管理端口来源。\n'
+            '面板（2095）与订阅（2096）默认仅监听 127.0.0.1，不暴露公网。\n'
+            '在本地电脑运行以下命令并保持连接，再打开上方面板地址：\n\n'
+            '```bash\nssh -N -L 2095:127.0.0.1:2095 root@' + s['ip'] + '\n```\n\n'
             '请妥善保管此文件。手动修改密码后，此处记录不会自动更新。\n').encode('utf-8')
 
-def legacy_admin_markdown(s):
-    content = ('# S-UI 面板登录信息\n\n'
-               '- 面板地址（通过 SSH 隧道） ' + PANEL + '/app/\n'
-               '- 管理账号 `' + s['username'] + '`\n'
-               '- 管理密码 `' + s['password'] + '`\n\n'
-               '在本地电脑运行以下命令，并保持连接。\n\n'
-               '```bash\nssh -N -L 2095:127.0.0.1:2095 root@' + s['ip'] + '\n```\n\n'
-               '请妥善保管此文件。手动修改密码后，此处记录不会自动更新。\n')
-    return content.encode('utf-8')
+def legacy_admin_markdowns(s):
+    public_md = ('# S-UI 面板登录信息\n\n'
+                 '- 面板地址 '+panel_url(s)+'\n'
+                 '- 管理账号 `' + s['username'] + '`\n'
+                 '- 管理密码 `' + s['password'] + '`\n\n'
+                 '默认 HTTP 未加密，请通过可信网络访问，限制管理端口来源。\n'
+                 '请妥善保管此文件。手动修改密码后，此处记录不会自动更新。\n').encode('utf-8')
+    old_ssh_md = ('# S-UI 面板登录信息\n\n'
+                  '- 面板地址（通过 SSH 隧道） ' + PANEL + '/app/\n'
+                  '- 管理账号 `' + s['username'] + '`\n'
+                  '- 管理密码 `' + s['password'] + '`\n\n'
+                  '在本地电脑运行以下命令，并保持连接。\n\n'
+                  '```bash\nssh -N -L 2095:127.0.0.1:2095 root@' + s['ip'] + '\n```\n\n'
+                  '请妥善保管此文件。手动修改密码后，此处记录不会自动更新。\n').encode('utf-8')
+    return (public_md, old_ssh_md)
 
 def save_admin_md(s):
     # 仅迁移与旧版模板和当前凭据完全一致的文档。
     payload = admin_markdown(s)
-    legacy = legacy_admin_markdown(s)
+    legacies = legacy_admin_markdowns(s)
+    sizes = {len(payload), *(len(x) for x in legacies)}
     for path in (ADMIN_MD, ADMIN_MD.with_name('sui-admin-auto.md')):
         try:
             with path.open('xb') as f:
@@ -146,10 +155,10 @@ def save_admin_md(s):
                 f.write(payload)
         except FileExistsError:
             if (path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1
-                    or path.stat().st_size not in (len(payload),len(legacy))):
+                    or path.stat().st_size not in sizes):
                 continue
             old = path.read_bytes()
-            if old == legacy:
+            if old in legacies:
                 import tempfile
                 tmp_name = None
                 try:
@@ -637,7 +646,11 @@ def select_domain(ip,exclude='',country='',state=None):
     own = ipaddress.ip_address(ip)
     @functools.lru_cache(maxsize=64)
     def resolve(h):
-        records = socket.getaddrinfo(h,443,type=socket.SOCK_STREAM)
+        try:
+            records = socket.getaddrinfo(h,443,type=socket.SOCK_STREAM)
+        except socket.gaierror:
+            time.sleep(0.3)
+            records = socket.getaddrinfo(h,443,type=socket.SOCK_STREAM)
         if not records:
             raise ValueError('DNS 未返回地址')
         families = {4:[],6:[]}
@@ -750,15 +763,14 @@ def select_domain(ip,exclude='',country='',state=None):
     print('   '+mode)
     return h,mode
 
-def free_port(p):
-    families = []
-    if has_ipv4():
-        families.append(socket.AF_INET)
-    if has_ipv6():
-        families.append(socket.AF_INET6)
+def free_port(p, ipv6=None):
+    families = ([socket.AF_INET6] if ipv6 is True else
+                [socket.AF_INET] if ipv6 is False else
+                ([socket.AF_INET] if has_ipv4() else []) + ([socket.AF_INET6] if has_ipv6() else []))
     for family in families:
         try:
             with socket.socket(family) as sock:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 if family == socket.AF_INET6:
                     with contextlib.suppress(OSError):
                         sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
@@ -781,7 +793,7 @@ def prepare():
         ports = [int(raw_port)]
     else:
         ports = [443,8443,2053,2083]
-    port = next((p for p in ports if free_port(p)),None)
+    port = next((p for p in ports if free_port(p, ':' in ip)),None)
     check(port, '无可用节点端口，请指定空闲的 SUI_PORT。')
     print('   服务器 %s  节点名称 %s  TCP %d' % (ip,tag,port))
     step('选择 REALITY 握手域名')
@@ -799,8 +811,13 @@ def prepare():
     commit(s)
     with LOG.open('xb') as log:
         # 私有目录和日志保持 0700/0600，系统软件包使用常规 umask。
-        proc = subprocess.run(['bash','-c','umask 022; exec bash "$@"','sui',str(installer)],
-                              input=b'n\n', stdout=log, stderr=subprocess.STDOUT)
+        try:
+            proc = subprocess.run(['bash','-c','umask 022; exec bash "$@"','sui',str(installer)],
+                                  input=b'n\n', stdout=log, stderr=subprocess.STDOUT, timeout=300)
+        except subprocess.TimeoutExpired as exc:
+            LOG.replace(BASE/'failed.log')
+            STATE.unlink()
+            raise RuntimeError('官方安装脚本超时（>300s），查看 /root/.sui-auto/failed.log 后重试。') from exc
     if proc.returncode != 0 or not BINARY.exists():
         LOG.replace(BASE/'failed.log')
         STATE.unlink()
@@ -952,8 +969,8 @@ def configure(panel,s):
     def detail():
         return api('clients?id='+str(c['id']))['clients'][0]
     check(c['enable'] and detail()['config']['vless']==user, '用户配置已更改。')
-    # 与 S-UI 新建入站表单一致。已有入站只读，沿用面板中的监听地址。
-    inbound = dict(type='vless',enable=True,tag=s['tag'],listen='::' if has_ipv6() else '0.0.0.0',listen_port=port,
+    # 按实际出口 IP 决定监听地址；已有入站只读，沿用面板中的监听地址。
+    inbound = dict(type='vless',enable=True,tag=s['tag'],listen='::' if ':' in ip else '0.0.0.0',listen_port=port,
                    tls_id=tls['id'],addrs=[dict(server=ip,server_port=port,remark='')],out_json={})
     row = panel.ensure('inbounds',inbound,str(c['id']))
     step('核对面板分享链接与 sing-box 配置')
@@ -982,7 +999,14 @@ def service_processes():
         if pid.isdecimal() and int(pid)>0:
             yield Path('/proc')/pid
 
-def process_owns_port(proc,port):
+def is_loopback_hex(name, addr_hex):
+    if name == 'tcp':
+        return int(addr_hex, 16).to_bytes(4, sys.byteorder) == b'\x7f\x00\x00\x01'
+    words = [int(addr_hex[i:i+8], 16).to_bytes(4, sys.byteorder) for i in range(0, 32, 8)]
+    raw = b''.join(words)
+    return raw in (b'\x00'*15 + b'\x01', b'\x00'*10 + b'\xff\xff\x7f\x00\x00\x01')
+
+def process_owns_port(proc,port,local_only=False):
     try:
         if not (proc/'exe').samefile(BINARY):
             return False
@@ -990,23 +1014,55 @@ def process_owns_port(proc,port):
         for f in (proc/'fd').iterdir():
             with contextlib.suppress(FileNotFoundError):
                 sockets.add(os.readlink(f))
+        found = False
         for name in ('tcp','tcp6'):
             table = proc/'net'/name
             if table.exists():
                 for line in table.read_text().splitlines()[1:]:
                     cols = line.split()
-                    if cols[3]=='0A' and int(cols[1].split(':')[1],16)==port and 'socket:['+cols[9]+']' in sockets:
-                        return True
+                    addr_hex, port_hex = cols[1].split(':')
+                    if cols[3]=='0A' and int(port_hex,16)==port and 'socket:['+cols[9]+']' in sockets:
+                        if local_only and not is_loopback_hex(name, addr_hex):
+                            return False
+                        found = True
+        return found
     except OSError:
         pass
     return False
 
-def wait_port(port):
+def wait_port(port,local_only=False):
     for _ in range(40):
-        if any(process_owns_port(p,port) for p in service_processes()):
+        if any(process_owns_port(p,port,local_only) for p in service_processes()):
             return
         time.sleep(0.5)
-    raise RuntimeError('S-UI 未监听 TCP '+str(port)+'，请检查 '+SERVICE_HINT+'。')
+    hint = '本机 127.0.0.1 TCP ' if local_only else 'TCP '
+    raise RuntimeError('S-UI 未按预期监听 '+hint+str(port)+'，请检查 '+SERVICE_HINT+'。')
+
+def lock_panel_local(panel, s):
+    cfg = panel.api('settings') or {}
+    updates = {}
+    # 仅在未配置 HTTPS 证书且监听为空（公网全网卡）时收敛到 127.0.0.1，保留用户手动设置。
+    if not cfg.get('webListen') and not (cfg.get('webCertFile') and cfg.get('webKeyFile')):
+        updates['webListen'] = '127.0.0.1'
+    if not cfg.get('subListen') and not (cfg.get('subCertFile') and cfg.get('subKeyFile')):
+        updates['subListen'] = '127.0.0.1'
+    if updates:
+        step('限制面板 2095 与订阅 2096 仅本机监听（127.0.0.1）')
+        panel.api('save', {'object': 'settings', 'action': 'set', 'data': json.dumps(updates)})
+        with contextlib.suppress(Exception):
+            panel.api('logout')
+        cmd = ['rc-service', 's-ui', 'restart'] if OPENRC else ['systemctl', 'restart', 's-ui']
+        check(subprocess.run(cmd, stdout=subprocess.DEVNULL).returncode == 0,
+              '重启 S-UI 失败，请检查 ' + SERVICE_HINT + '。')
+        wait_port(2095, local_only='webListen' in updates or cfg.get('webListen') == '127.0.0.1')
+        panel.api('login', {'user': s['username'], 'pass': s['password']})
+        cfg = panel.api('settings') or {}
+    if cfg.get('webListen') == '127.0.0.1':
+        wait_port(2095, local_only=True)
+    if cfg.get('subListen') == '127.0.0.1':
+        sub_port = int(cfg.get('subPort') or 2096) if str(cfg.get('subPort') or '2096').isdecimal() else 2096
+        wait_port(sub_port, local_only=True)
+    return cfg.get('webListen') == '127.0.0.1'
 
 def uninstall():
     import shutil, sqlite3
@@ -1074,8 +1130,9 @@ def uninstall():
         if not log.is_symlink() and log.is_file():
             log.unlink()
     if s.get('username') and s.get('password'):
+        templates = (admin_markdown(s), *legacy_admin_markdowns(s))
         for md in (ADMIN_MD,ADMIN_MD.with_name('sui-admin-auto.md')):
-            if not md.is_symlink() and md.is_file() and md.stat().st_size<4096 and md.read_bytes() in (admin_markdown(s),legacy_admin_markdown(s)):
+            if not md.is_symlink() and md.is_file() and md.stat().st_size<4096 and md.read_bytes() in templates:
                 md.unlink()
     shutil.rmtree(app)
     unit.unlink()
@@ -1112,6 +1169,7 @@ def main():
     panel = Panel()
     panel.api('login',{'user':s['username'],'pass':s['password']})
     try:
+        local_panel = lock_panel_local(panel, s)
         step('保存已验证的面板登录信息')
         save_admin_md(s)
         if (ACTION=='refresh' or 'pending' in s or s.get('completed') or s.get('ranking')!=3
@@ -1124,8 +1182,11 @@ def main():
         with contextlib.suppress(Exception):
             panel.api('logout')
     ip = s['ip']
+    panel_line = (PANEL+'/app/（仅本机监听，不暴露公网）\n'
+                  'SSH 隧道          ssh -N -L 2095:127.0.0.1:2095 root@'+ip
+                  if local_panel else panel_url(s))
     summary = ('S-UI '+s['version']+' | VLESS + REALITY + Vision\n'
-               '面板地址          '+panel_url(s)+'\n'
+               '面板地址          '+panel_line+'\n'
                '管理账号          '+s['username']+'\n管理密码          '+s['password']+'\n'
                '入站及客户端名称  '+s['tag']+'\n'
                '节点              '+('['+ip+']' if ':' in ip else ip)+':'+str(s['port'])+' TCP\n'
@@ -1139,8 +1200,12 @@ def main():
     print('\n本机配置和监听检查通过。凭据和链接保存在 '+str(RESULT)+'（600）。')
     if sys.stdout.isatty() or ENV('SSH_CONNECTION') or ENV('SUI_SHOW')=='1':
         print(summary)
-    print('请在云安全组和主机防火墙放行节点 TCP '+str(s['port'])+
-          '，限制管理端口 2095 和订阅端口 2096。未修改防火墙，公网连通性需从客户端验证。')
+    if local_panel:
+        print('请在云安全组和主机防火墙放行节点 TCP '+str(s['port'])+
+              '（2095/2096 仅监听 127.0.0.1，无需对外放行）。未修改防火墙，公网连通性需从客户端验证。')
+    else:
+        print('请在云安全组和主机防火墙放行节点 TCP '+str(s['port'])+
+              '，限制管理端口 2095 和订阅端口 2096。未修改防火墙，公网连通性需从客户端验证。')
 
 if __name__=='__main__':
     try:
