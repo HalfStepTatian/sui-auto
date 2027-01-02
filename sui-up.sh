@@ -309,7 +309,7 @@ def node_location(ip, country):
     return country, names.get(country, country) or 'VLESS-Reality-'+secrets.token_hex(3)
 
 # NetAPI 区域排名 https://netapi.com/ (CC BY 4.0)，优先取中腰部（51–300 名）去大厂后按连接性实测选站。
-FINGERPRINTS = ('edge','qq','360','safari')
+FINGERPRINTS = ('edge','firefox','safari','qq')
 ROOT_RE = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:com|org|net|store|games?|shop|online|app|tech|global|info|media|cloud|digital|world|live|video|io)')
 REGIONAL = re.compile(r'hongkong|taiwan|china|japan|tokyo|singapore|korea|london|america|australia|canada|europe|germany|france|malaysia|brazil|india|russia|thailand|vietnam|indonesia|newyork|shanghai|beijing|macau|macao|asia|(?:^|-)(?:hk|tw|jp|sg|kr|cn|us|de|fr|gb|in|au|ca|br|ru|th|vn|id|mo|eu|usa|uk|nyc|hkg|aus|eng|emea|apac)(?:-|$)|^(?:hk|tw|jp|sg|kr|cn|nyc)(?=[0-9])')
 EXCLUDED = re.compile(
@@ -330,7 +330,7 @@ EXCLUDED = re.compile(
     r'crypto|binance|coinbase|kraken|wallet|'
     # 政治/综合新闻、宗教、政府邮务与短链
     r'news|times|post|guardian|cnn|bbc|fox|nbc|cbs|abc|reuters|apnews|bloomberg|wsj|forbes|huffpost|politico|atlantic|dailymail|independent|'
-    r'thehill|breitbart|npr|pbs|vox|slate|salon|drudge|axios|propublica|dailywire|newsmax|oann|motherjones|nationalreview|usatoday|msnbc|cnbc|sfgate|'
+    r'thehill|breitbart|npr|pbs|vox|slate|salon|drudge|axios|propublica|dailywire|newsmax|oann|motherjones|nationalreview|usatoday|msnbc|cnbc|sfgate|dailybeast|'
     r'bible|church|usps|^irs$|gov|^bit$|tinyurl|linktr|^xn--'
 )
 
@@ -682,7 +682,7 @@ class Panel:
 
 def fingerprint(s):
     fp = s.get('fingerprint')
-    check(fp in FINGERPRINTS,'浏览器指纹必须为 edge、qq、360 或 safari。')
+    check(fp in FINGERPRINTS,'浏览器指纹必须为 edge、firefox、safari 或 qq。')
     return fp
 
 def tls_data(s,h):

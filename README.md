@@ -76,7 +76,7 @@ ssh -N -L 2095:127.0.0.1:2095 root@<VPS公网IP>   # 非 22 端口会自动带�
 
 ### 2. 随机 uTLS 指纹
 
-- 首次安装从 Edge（`edge`）、QQ（`qq`）、360（`360`）和 Safari（`safari`）中随机选择一种 uTLS 指纹。
+- 首次安装从 Edge（`edge`）、Firefox（`firefox`）、Safari（`safari`）和 QQ（`qq`）中随机选择一种 uTLS 指纹。
 - 重复运行或 `refresh` 时优先保留面板中已合规的指纹，其次沿用安装记录中的有效值，均无效时重新随机，并确保面板、记录与 `vless://` 链接中的 `fp` 参数完全一致。
 
 ---
